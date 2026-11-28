@@ -25,7 +25,7 @@ import sys
 
 import pytest
 
-from conftest import build_temp, compile_c, requires_gcc
+from conftest import build_temp, compile_c, host_c_compiler, requires_gcc
 from sonalgebraic.analysis.semantics import check_program
 from sonalgebraic.analysis.typesys import runtime_features_for_program
 from sonalgebraic.backend.c_runtime import RUNTIME_HEADER, RUNTIME_SOURCE
@@ -153,7 +153,7 @@ def _run_source(source: str, backend: str, opt: str, stem: str) -> subprocess.Co
             text = _LEAK_SHIM + "\n" + compile_c(source)
             text = text.replace("sa_program_end:", "sa_program_end: atexit(sa__rep);", 1)
             c_path.write_text(text, encoding="utf-8")
-            gcc = shutil.which("gcc")
+            gcc = host_c_compiler()
             assert gcc is not None
             command = [gcc, str(c_path), opt, "-std=c11", *net_libs, "-o", str(exe)]
         else:

@@ -10,10 +10,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
-from conftest import build_temp, compile_user_c, expect_error, requires_gcc, requires_windows
+from conftest import build_temp, compile_user_c, expect_error, host_c_compiler, requires_gcc, requires_windows
 from sonalgebraic.analysis.semantics import check_program
 from sonalgebraic.backend.c_runtime import RUNTIME
 from sonalgebraic.backend.native import generate_native_llvm_ir
@@ -21,6 +22,8 @@ from sonalgebraic.core import ast
 from sonalgebraic.core.errors import SonCompileError
 from sonalgebraic.frontend.parser import parse_program
 from test_coroutines import _build_and_run
+
+HOST_CC = host_c_compiler()
 
 _FN = "SUB(x AS NUM AS LONG) AS NUM AS LONG"
 
@@ -412,7 +415,9 @@ def test_gui_run_returns_after_windows_close_and_releases_handlers() -> None:
         c_path = Path(temp) / "gui.c"
         c_path.write_text(c_text, encoding="utf-8")
         exe = Path(temp) / "gui.exe"
-        build = subprocess.run(["gcc", str(c_path), "-O2", "-std=c11", "-o", str(exe), "-lm", "-luser32", "-lgdi32"], text=True, capture_output=True)
+        assert HOST_CC is not None
+        math_args = [] if sys.platform == "win32" else ["-lm"]
+        build = subprocess.run([HOST_CC, str(c_path), "-O2", "-std=c11", "-o", str(exe), *math_args, "-luser32", "-lgdi32"], text=True, capture_output=True)
         assert build.returncode == 0, build.stderr[-3000:]
         run = subprocess.run([str(exe)], text=True, capture_output=True, timeout=60)
     assert run.returncode == 0, run.stderr
@@ -447,7 +452,8 @@ def test_gui_run_dispatches_queued_clicks_to_matching_button() -> None:
         source = Path(temp) / "probe.c"
         source.write_text("#define SA_ENABLE_GUI\n" + RUNTIME + _GUI_DISPATCH_MAIN, encoding="utf-8")
         exe = Path(temp) / "probe.exe"
-        build = subprocess.run(["gcc", "-O1", "-o", str(exe), str(source), "-luser32", "-lgdi32"], capture_output=True, text=True)
+        assert HOST_CC is not None
+        build = subprocess.run([HOST_CC, "-D_CRT_SECURE_NO_WARNINGS", "-O1", "-o", str(exe), str(source), "-luser32", "-lgdi32"], capture_output=True, text=True)
         assert build.returncode == 0, build.stderr[-3000:]
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
     # 没挂回调的 id 4 被跳过，id 5 派发一次；派发期间多持的那份计数已还回去
@@ -570,8 +576,9 @@ def test_gui_dispatch_cleanup_preserves_error_and_try_stack(
         source = Path(temp) / "probe.c"
         source.write_text(_LEAK_SHIM + defines + RUNTIME + _GUI_DISPATCH_CLEANUP_MAIN, encoding="utf-8")
         exe = Path(temp) / "probe.exe"
+        assert HOST_CC is not None
         build = subprocess.run(
-            ["gcc", opt, "-std=c11", "-o", str(exe), str(source), "-luser32", "-lgdi32"],
+            [HOST_CC, "-D_CRT_SECURE_NO_WARNINGS", opt, "-std=c11", "-o", str(exe), str(source), "-luser32", "-lgdi32"],
             capture_output=True, text=True,
         )
         assert build.returncode == 0, build.stderr[-3000:]

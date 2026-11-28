@@ -41,8 +41,8 @@ def is_managed_type(
     entities: dict[str, ast.EntityDef],
     external_modules: dict[str, ModuleExports],
 ) -> bool:
-    """只判断 f=/m= 的资源类型；PROMISE 继续由单消费者协议负责。"""
-    if type_spec.array_size is not None or type_spec.name == "PROMISE":
+    """判断 f=/m= 的资源类型；包含 PROMISE。"""
+    if type_spec.array_size is not None:
         return False
     return resource_traits(type_spec, entities, external_modules).has_resources
 
@@ -591,6 +591,11 @@ class _Walker:
             self.call_args(expr.name, expr.args, expr.line_no)
         elif isinstance(expr, ast.AwaitExpr | ast.SyncExpr):
             self.read_expr(expr.operand)
+            if isinstance(expr.operand, ast.VarRef):
+                kind = self.expr_type(expr.operand)
+                if kind.name == "PROMISE":
+                    self.use(expr.operand.name, expr.line_no, write=True)
+                    self.moved.add(expr.operand.name.lower())
 
     def call_args(self, name: str, args: list[ast.Expr], line: int) -> None:
         # 经 callable / 函数引用变量调用，本身就是对这个变量的一次读：被 m= 移走之后再调用要报错

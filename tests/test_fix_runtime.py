@@ -18,6 +18,7 @@ import sys
 
 import pytest
 
+from conftest import host_c_compiler
 from sonalgebraic.backend import c_runtime
 from sonalgebraic.backend.c_runtime import (
     RUNTIME,
@@ -28,11 +29,12 @@ from sonalgebraic.backend.c_runtime import (
 )
 from sonalgebraic.driver.compiler import find_c_compiler
 
-HAS_GCC = shutil.which("gcc") is not None
+HOST_CC = host_c_compiler()
+HAS_GCC = HOST_CC is not None
 HAS_ZIG = shutil.which("zig") is not None
 HAS_C_COMPILER = find_c_compiler() is not None
 
-requires_gcc = pytest.mark.skipif(not HAS_GCC, reason="需要 MinGW gcc 才能实际编译运行 runtime")
+requires_gcc = pytest.mark.skipif(not HAS_GCC, reason="需要原生 C 编译器（clang / MinGW gcc）才能实际编译运行 runtime")
 requires_zig = pytest.mark.skipif(not HAS_ZIG, reason="需要 zig 才能交叉编译到 POSIX 目标")
 requires_c_compiler = pytest.mark.skipif(not HAS_C_COMPILER, reason="未找到可用的 C 编译器")
 requires_windows = pytest.mark.skipif(
@@ -271,13 +273,14 @@ int main(int argc, char** argv) {
 @requires_gcc
 @requires_windows  # 探针直接调 Win32 的 MSG/PeekMessageW 和只在 Win32 分支定义的 GUI 符号
 def test_runtime_behaviour_on_host() -> None:
+    assert HOST_CC is not None
     with work_dir("sa-rt-") as temp:
         root = Path(temp)
         source = root / "probe.c"
         source.write_text(ALL_FEATURES + RUNTIME + _BEHAVIOUR_MAIN, encoding="utf-8")
         exe = root / "probe.exe"
         build = subprocess.run(
-            ["gcc", "-O1", "-o", str(exe), str(source), "-lws2_32", "-lwinhttp", "-lsecur32", "-luser32", "-lgdi32"],
+            [HOST_CC, "-D_CRT_SECURE_NO_WARNINGS", "-O1", "-o", str(exe), str(source), "-lws2_32", "-lwinhttp", "-lsecur32", "-lcrypt32", "-luser32", "-lgdi32"],
             capture_output=True,
             text=True,
         )
@@ -333,13 +336,14 @@ int main(void) {
 @requires_windows  # 同上：GUI 探针是 Win32 专属的
 def test_closing_window_invalidates_its_widget_handles() -> None:
     """关窗后控件句柄必须失效，否则 HWND 被系统复用时 SET_TEXT 会打到别人窗口上。"""
+    assert HOST_CC is not None
     with work_dir("sa-gui-") as temp:
         root = Path(temp)
         source = root / "gui_probe.c"
         source.write_text("#define SA_ENABLE_GUI\n" + RUNTIME + _GUI_MAIN, encoding="utf-8")
         exe = root / "gui_probe.exe"
         build = subprocess.run(
-            ["gcc", "-O1", "-o", str(exe), str(source), "-luser32", "-lgdi32"],
+            [HOST_CC, "-D_CRT_SECURE_NO_WARNINGS", "-O1", "-o", str(exe), str(source), "-luser32", "-lgdi32"],
             capture_output=True,
             text=True,
         )

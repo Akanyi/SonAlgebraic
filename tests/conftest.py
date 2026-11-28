@@ -27,7 +27,37 @@ from sonalgebraic.analysis.semantics import check_program
 HAS_C_COMPILER = find_c_compiler() is not None
 import shutil
 
-HAS_GCC = shutil.which("gcc") is not None
+
+def _is_native_gcc(path: str) -> bool:
+    """判定 gcc 是否为原生 Windows 编译器（非 Cygwin）。
+
+    Cygwin gcc 定义 __CYGWIN__ 而非 _WIN32，编出的是 POSIX 目标——Win32 GUI、
+    Schannel TLS、Winsock socket 全部失效。测试探针必须绕开它。
+    """
+    import subprocess
+
+    try:
+        res = subprocess.run([path, "-dumpmachine"], capture_output=True, text=True, timeout=5)
+        return "cygwin" not in res.stdout.lower()
+    except Exception:
+        return False
+
+
+def host_c_compiler() -> str | None:
+    """给测试探针用的本机 C 编译器选择：Windows 上优先原生工具（MinGW gcc/clang/zig/cl），跳过 Cygwin gcc。"""
+    if sys.platform == "win32":
+        gcc = shutil.which("gcc")
+        if gcc and _is_native_gcc(gcc):
+            return gcc
+        for name in ("clang", "zig", "cl"):
+            found = shutil.which(name)
+            if found:
+                return found
+        return None
+    return shutil.which("gcc") or shutil.which("clang")
+
+
+HAS_GCC = host_c_compiler() is not None
 HAS_NATIVE_COMPILER = find_native_compiler() is not None
 
 requires_c_compiler = pytest.mark.skipif(

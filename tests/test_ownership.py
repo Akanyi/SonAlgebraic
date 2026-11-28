@@ -112,14 +112,14 @@ def test_rejects_value_types() -> None:
     expect_error(_main("20 DIM a AS HANDLE AS FILE AS VAR\n30 DIM b AS HANDLE AS FILE AS VAR\n40 a f= b"), "只适用于 STRING / SYMBOL / ERROR")
 
 
-def test_rejects_arrays_and_promises() -> None:
+def test_rejects_arrays_and_accepts_promises() -> None:
     expect_error(_main("20 DIM a[2] AS STRING AS VAR\n30 DIM b[2] AS STRING AS VAR\n40 a m= b"), "只适用于 STRING / SYMBOL / ERROR")
-    expect_error(
+    # PROMISE 移动是合法的
+    check_program(parse_program(
         "5 ASYNC SUB f() AS NUM AS LONG\n6 RETURN 1\n7 .ENDSUB\n" + _main(
             "20 DIM p AS PROMISE OF NUM AS LONG AS VAR\n30 DIM q AS PROMISE OF NUM AS LONG AS VAR\n40 p m= q"
-        ),
-        "只适用于 STRING / SYMBOL / ERROR",
-    )
+        )
+    ))
 
 
 def test_rejects_entity_without_managed_fields() -> None:

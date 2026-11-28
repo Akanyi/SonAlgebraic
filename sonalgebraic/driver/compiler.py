@@ -27,6 +27,16 @@ from ..packaging.slib import build_slib
 from ..packaging.toolchain import LIBRARY_FILE_SUFFIXES, validate_link_library
 from ..packaging.spkg import extract_spkg, spkg_module_source
 from ..packaging.toolchain import host_target, normalize_target
+from .project import ProjectConfig, discover_project_config, resolve_project_spkgs
+
+
+@dataclass(frozen=True)
+class CompilerContext:
+    project: ProjectConfig | None
+    project_name: str
+    target: str | None
+    backend: str
+    spkgs: list[Path]
 
 
 @dataclass(frozen=True)
@@ -34,6 +44,28 @@ class BuildResult:
     c_path: Path
     exe_path: Path | None
     compiler: str | None
+
+
+def resolve_compiler_context(
+    source_path: Path | None = None,
+    *,
+    target: str | None = None,
+    backend: str | None = None,
+    spkgs: list[Path] | None = None,
+    project: ProjectConfig | None = None,
+) -> CompilerContext:
+    cfg = project if project is not None else discover_project_config(source_path)
+    effective_target = target if target is not None else (cfg.target if cfg is not None else None)
+    effective_backend = backend if backend is not None else (cfg.backend if cfg is not None else "c")
+    effective_spkgs = resolve_project_spkgs(cfg, spkgs)
+    project_name = cfg.name if cfg is not None else (source_path.stem if source_path is not None else "app")
+    return CompilerContext(
+        project=cfg,
+        project_name=project_name,
+        target=effective_target,
+        backend=effective_backend,
+        spkgs=effective_spkgs,
+    )
 
 
 def compile_to_native_ir(source_path: Path, ir_path: Path, spkgs: list[Path] | None = None) -> Path:
@@ -239,12 +271,19 @@ def read_module_source_for_check(module: str, source_root: Path, spkg_dirs: list
 
 
 def read_slib_root_source_for_check(slib_path: Path) -> str:
+    from ..packaging.slib import verify_slib_integrity, verify_unit_export_hash
+
     with ZipFile(slib_path) as archive:
         manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+        verify_slib_integrity(archive, manifest, slib_path)
         root_module = manifest.get("root_module")
         for item in manifest.get("units", []):
             if item.get("module") == root_module:
-                return archive.read(item["source_entry"]).decode("utf-8-sig")
+                source_text = archive.read(item["source_entry"]).decode("utf-8-sig")
+                program = parse_program(source_text)
+                exports = collect_exports(root_module, program)
+                verify_unit_export_hash(manifest, root_module, exports, slib_path)
+                return source_text
     raise SonCompileError(f".slib 缺少根模块源码: {slib_path}")
 
 
@@ -446,9 +485,24 @@ def missing_compiler_error(target: str | None, native: bool = False) -> SonCompi
 def find_c_compiler(target: str | None = None) -> str | None:
     if normalize_target(target) != host_target():
         return "zig" if shutil.which("zig") else None
-    for name in ("gcc", "clang", "tcc", "zig", "cl"):
-        if shutil.which(name):
+    
+    if sys.platform == "win32":
+        for name in ("gcc", "clang", "zig", "cl"):
+            path = shutil.which(name)
+            if not path:
+                continue
+            if name == "gcc":
+                try:
+                    res = subprocess.run([path, "-dumpmachine"], capture_output=True, text=True, timeout=5)
+                    if "cygwin" in res.stdout.lower():
+                        continue
+                except (OSError, subprocess.SubprocessError):
+                    continue
             return name
+    else:
+        for name in ("gcc", "clang", "tcc", "zig", "cl"):
+            if shutil.which(name):
+                return name
     return None
 
 

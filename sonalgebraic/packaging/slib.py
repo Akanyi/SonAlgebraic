@@ -12,7 +12,7 @@ from ..analysis.exports import collect_exports
 from ..analysis.typesys import runtime_features_for_program
 from ..backend.c_runtime import RUNTIME_HEADER
 from .module_compiler import compile_module
-from ..core.module_model import ModuleUnit
+from ..core.module_model import ModuleExports, ModuleUnit
 from ..core.names import module_c_name
 from ..frontend.parser import parse_program
 from .toolchain import (
@@ -91,6 +91,9 @@ def build_slib(
 
         entries = _collect_archive_entries(units, binary_result, dynamic, target_name)
         manifest["hashes"] = {name: _sha256_bytes(path.read_bytes()) for name, path in entries.items()}
+        manifest["export_hashes"] = {
+            unit.module: _exports_signature_hash(unit.exports) for unit in units.values()
+        }
 
         with ZipFile(output_path, "w", ZIP_DEFLATED) as archive:
             archive.writestr("manifest.json", json.dumps(manifest, indent=2))
@@ -235,6 +238,7 @@ def _load_slib(
 
             program = parse_program(source_text)
             exports = collect_exports(module, program)
+            verify_unit_export_hash(manifest, module, exports, slib_path)
             uses = {use.alias.lower(): use.module for use in program.uses}
             runtime_features = item.get("runtime_features") or sorted(runtime_features_for_program(program, uses))
             module_units[key] = ModuleUnit(
@@ -257,6 +261,73 @@ def _sha256_bytes(data: bytes) -> str:
     return f"sha256:{hashlib.sha256(data).hexdigest()}"
 
 
+def _exports_signature_hash(exports: ModuleExports) -> str:
+    """对导出签名做规范化摘要：entities / consts / subs 的对外可见结构。"""
+    payload = {
+        "module": exports.module,
+        "header_name": exports.header_name,
+        "entities": [
+            {
+                "name": entity.name,
+                "fields": [
+                    {"name": field.name, "type": _type_spec_signature(field.type_spec)}
+                    for field in entity.fields
+                ],
+            }
+            for entity in exports.entities.values()
+        ],
+        "consts": [
+            {
+                "name": decl.name,
+                "type": _type_spec_signature(decl.type_spec),
+                "mutable": decl.mutable,
+            }
+            for decl in exports.consts.values()
+        ],
+        "subs": [
+            {
+                "name": sub.name,
+                "visibility": sub.visibility,
+                "is_async": sub.is_async,
+                "return_type": _type_spec_signature(sub.return_type),
+                "params": [
+                    {
+                        "name": param.name,
+                        "by_ref": param.by_ref,
+                        "type": _type_spec_signature(param.type_spec),
+                    }
+                    for param in sub.params
+                ],
+            }
+            for sub in exports.subs.values()
+        ],
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _sha256_bytes(canonical.encode("utf-8"))
+
+
+def _type_spec_signature(type_spec) -> dict[str, object]:
+    return {
+        "name": type_spec.name,
+        "subtype": type_spec.subtype,
+        "inner": _type_spec_signature(type_spec.inner) if type_spec.inner is not None else None,
+        "array_size": type_spec.array_size,
+        "params": (
+            [
+                {
+                    "name": param.name,
+                    "by_ref": param.by_ref,
+                    "type": _type_spec_signature(param.type_spec),
+                }
+                for param in type_spec.params
+            ]
+            if type_spec.params is not None
+            else None
+        ),
+        "managed": type_spec.managed,
+    }
+
+
 def _archive_entry_names(archives: object) -> set[str]:
     names: set[str] = set()
     if not isinstance(archives, dict):
@@ -269,6 +340,16 @@ def _archive_entry_names(archives: object) -> set[str]:
             if isinstance(value, str):
                 names.add(value)
     return names
+
+
+    _verify_slib_hashes(archive, manifest, slib_path)
+
+
+def verify_slib_integrity(archive: ZipFile, manifest: dict, slib_path: Path) -> None:
+    """供外部只读路径（如 check_source 读 .slib 源码）复用的完整性校验入口。"""
+    if manifest.get("format") != SLIB_FORMAT or manifest.get("version") not in SUPPORTED_SLIB_VERSIONS:
+        raise SonCompileError(f"不支持的 .slib 格式: {slib_path}")
+    _verify_slib_hashes(archive, manifest, slib_path)
 
 
 def _verify_slib_hashes(archive: ZipFile, manifest: dict, slib_path: Path) -> None:
@@ -318,6 +399,55 @@ def _verify_slib_hashes(archive: ZipFile, manifest: dict, slib_path: Path) -> No
     missing = sorted(required - set(hashes))
     if missing:
         raise SonCompileError(f".slib 缺少 hash 声明: {', '.join(missing)}")
+
+    _verify_export_hashes_manifest(manifest, slib_path)
+
+
+def _verify_export_hashes_manifest(manifest: dict, slib_path: Path) -> None:
+    """校验 v3+ manifest.export_hashes 结构与模块覆盖完整性。"""
+    version = manifest.get("version")
+    export_hashes = manifest.get("export_hashes")
+    if not export_hashes:
+        if isinstance(version, int) and version >= HASHED_SLIB_VERSION:
+            raise SonCompileError(f".slib v{version} 必须带 export_hashes 清单: {slib_path}")
+        return
+    if not isinstance(export_hashes, dict):
+        raise SonCompileError(f".slib manifest.export_hashes 必须是对象: {slib_path}")
+    for module, expected in export_hashes.items():
+        if not isinstance(module, str) or not isinstance(expected, str):
+            raise SonCompileError(f".slib manifest.export_hashes 包含非法项: {slib_path}")
+        if not expected.lower().startswith("sha256:"):
+            raise SonCompileError(f".slib 不支持的导出签名 hash 格式: {module}")
+
+    unit_modules = {
+        item["module"]
+        for item in manifest.get("units", [])
+        if isinstance(item, dict) and isinstance(item.get("module"), str)
+    }
+    missing = sorted(unit_modules - set(export_hashes))
+    if missing:
+        raise SonCompileError(f".slib 缺少导出签名 hash 声明: {', '.join(missing)}")
+
+
+def verify_unit_export_hash(
+    manifest: dict,
+    module: str,
+    exports: ModuleExports,
+    slib_path: Path,
+) -> None:
+    """校验单元重新解析出的导出签名与 manifest.export_hashes 一致。"""
+    export_hashes = manifest.get("export_hashes")
+    if not export_hashes:
+        version = manifest.get("version")
+        if isinstance(version, int) and version >= HASHED_SLIB_VERSION:
+            raise SonCompileError(f".slib v{version} 必须带 export_hashes 清单: {slib_path}")
+        return
+    expected = export_hashes.get(module)
+    if not isinstance(expected, str):
+        raise SonCompileError(f".slib 缺少导出签名 hash 声明: {module}")
+    actual = _exports_signature_hash(exports)
+    if actual.lower() != expected.lower():
+        raise SonCompileError(f".slib 导出签名 hash 校验失败: {module}")
 
 
 def unit_manifest(unit: ModuleUnit) -> dict[str, object]:

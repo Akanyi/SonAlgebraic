@@ -55,7 +55,7 @@ def test_signal_macro_names_compile_and_run() -> None:
         exe = root / "probe.exe"
         compiler = find_c_compiler()
         assert compiler is not None
-        run_c_compiler(compiler, [c_file], exe)
+        run_c_compiler(compiler, [c_file], exe, include_dir=root)
         result = subprocess.run([str(exe)], cwd=root, text=True, capture_output=True, timeout=30)
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "42"
