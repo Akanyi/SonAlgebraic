@@ -26,7 +26,7 @@ from ..core.scopes import ScopeGraph
 from ..core.walk import child_bodies as _child_bodies, walk_statements
 from .builtin_effects import ArgumentEffect, builtin_effect
 from .resource_traits import has_explicit_resources, resource_traits
-from .typesys import callable_symbol_type, describe_type, is_managed_handle, is_managed_resource, is_promise, is_string, is_sub_ptr, is_sub_type, resolve_c_func, resolve_managed_container_function, resolve_path_type, same_type_spec, sub_signature, type_of
+from .typesys import callable_symbol_type, describe_type, is_error, is_managed_handle, is_managed_resource, is_promise, is_string, is_sub_ptr, is_sub_type, resolve_c_func, resolve_managed_container_function, resolve_path_type, same_type_spec, sub_signature, type_of
 
 if TYPE_CHECKING:
     from .semantics import Symbol
@@ -54,7 +54,7 @@ def _frame_owns(kind: str, type_spec: ast.TypeSpec) -> bool:
     if kind == "local":
         return True
     if kind == "param":
-        return is_string(type_spec) or type_spec.name == "ENTITY" or is_sub_type(type_spec) or is_promise(type_spec)
+        return is_string(type_spec) or type_spec.name == "ENTITY" or is_sub_type(type_spec) or is_promise(type_spec) or is_error(type_spec)
     return False
 
 
