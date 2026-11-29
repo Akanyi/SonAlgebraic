@@ -26,7 +26,7 @@ from ..core.scopes import ScopeGraph
 from ..core.walk import child_bodies as _child_bodies, walk_statements
 from .builtin_effects import ArgumentEffect, builtin_effect
 from .resource_traits import has_explicit_resources, resource_traits
-from .typesys import callable_symbol_type, describe_type, is_managed_handle, is_managed_resource, is_string, is_sub_ptr, is_sub_type, resolve_c_func, resolve_managed_container_function, resolve_path_type, same_type_spec, sub_signature, type_of
+from .typesys import callable_symbol_type, describe_type, is_managed_handle, is_managed_resource, is_promise, is_string, is_sub_ptr, is_sub_type, resolve_c_func, resolve_managed_container_function, resolve_path_type, same_type_spec, sub_signature, type_of
 
 if TYPE_CHECKING:
     from .semantics import Symbol
@@ -50,11 +50,11 @@ def is_managed_type(
 def _frame_owns(kind: str, type_spec: ast.TypeSpec) -> bool:
     """本帧是否真正持有这个变量的资源。局部 DIM 总是持有；按值参数只有 STRING、含托管
     字段的 ENTITY 会在入口被深拷贝进本帧，callable 在入口多持有一份引用计数，SYMBOL / ERROR 按值参数只是调用方指针的浅拷贝，
-    释放它就是释放调用方的东西。"""
+    释放它就是释放调用方的东西。PROMISE 按值参数是单消费者句柄的移交，在 RETURN / m= 时允许整体转出。"""
     if kind == "local":
         return True
     if kind == "param":
-        return is_string(type_spec) or type_spec.name == "ENTITY" or is_sub_type(type_spec)
+        return is_string(type_spec) or type_spec.name == "ENTITY" or is_sub_type(type_spec) or is_promise(type_spec)
     return False
 
 
@@ -95,7 +95,9 @@ def sub_has_explicit_resources(
              *(stmt.type_spec for stmt in walk_statements(sub.body) if isinstance(stmt, ast.LocalDeclaration))]
     for kind in kinds:
         try:
-            if has_explicit_resources(kind, entities, external_modules):
+            if is_promise(kind) or has_explicit_resources(kind, entities, external_modules):
+                # PROMISE 不算显式托管资源（explicit 继承内层结果类型，按值转发参数因此合法），
+                # 但它必须触发所有权 walker：q = p 复制、重复 AWAIT/SYNC 消费是 NA-01 的核心诊断。
                 return True
         except SonCompileError:
             # 类型错误由语义检查给出；此处只探测是否需要资源检查。
@@ -166,11 +168,13 @@ class _Walker:
         if self.explicit_resources and any(isinstance(stmt, ast.Gosub) for stmt in walk_statements(self.sub.body)):
             raise SonCompileError("含显式托管资源的 SUB 暂不支持 GOSUB，请使用 SUB 调用", self.sub.line_no)
         for param in self.sub.params:
-            if self.move_only(param.type_spec) and not param.by_ref:
+            if not is_promise(param.type_spec) and self.move_only(param.type_spec) and not param.by_ref:
                 raise SonCompileError(f"独占资源参数必须使用 AS REF，不能按值复制: {param.name}", param.line_no)
         self.block(self.sub.body)
 
     def move_only(self, kind: ast.TypeSpec) -> bool:
+        if is_promise(kind):
+            return True
         traits = resource_traits(kind, self.entities, self.external_modules)
         return traits.explicit and traits.move_only
 
@@ -382,7 +386,8 @@ class _Walker:
             if stmt.expr is not None and self.move_only(self.sub.return_type):
                 if isinstance(stmt.expr, ast.VarRef):
                     root = stmt.expr.name.split(".")[0].lower()
-                    if root in self.borrowed or self.info[root].kind != "local":
+                    allowed_kinds = {"local", "param"} if is_promise(self.sub.return_type) else {"local"}
+                    if root in self.borrowed or self.info[root].kind not in allowed_kinds:
                         raise SonCompileError("RETURN 不能转出借用、REF 参数或全局资源的所有权", stmt.line_no)
                     if self.frozen(root):
                         raise SonCompileError("RETURN 不能转出仍被 f= 借出的独占资源", stmt.line_no)
@@ -593,9 +598,23 @@ class _Walker:
             self.read_expr(expr.operand)
             if isinstance(expr.operand, ast.VarRef):
                 kind = self.expr_type(expr.operand)
-                if kind.name == "PROMISE":
-                    self.use(expr.operand.name, expr.line_no, write=True)
-                    self.moved.add(expr.operand.name.lower())
+                if is_promise(kind):
+                    self.consume_promise_var(expr.operand.name, expr.line_no)
+
+    def consume_promise_var(self, name: str, line: int) -> None:
+        root = name.split(".")[0].lower()
+        info = self.info.get(root)
+        if info is None:
+            return
+        if root in self.borrowed:
+            raise SonCompileError(f"借用来的 PROMISE 不持有消费权: {name}", line)
+        if self.frozen(root):
+            raise SonCompileError(f"PROMISE 变量已被 f= 借出，借用存续期间不能消费或移交: {name}", line)
+        if info.kind in {"global", "ref_param"}:
+            raise SonCompileError(f"不能直接消费或移交全局或 AS REF 的 PROMISE: {name}", line)
+        if self.loop_blocks and info.block < self.loop_blocks[-1]:
+            raise SonCompileError(f"循环体内不能消费或移交循环外声明的 PROMISE: {name}", line)
+        self.moved.add(name.lower())
 
     def call_args(self, name: str, args: list[ast.Expr], line: int) -> None:
         # 经 callable / 函数引用变量调用，本身就是对这个变量的一次读：被 m= 移走之后再调用要报错
@@ -627,7 +646,14 @@ class _Walker:
                 self.use(arg.name, arg.line_no, write=True)
             else:
                 if self.move_only(kind) and params:
-                    raise SonCompileError("独占资源不能按值传参；请使用 AS REF", arg.line_no)
+                    if is_promise(kind):
+                        if isinstance(arg, ast.VarRef):
+                            self.consume_promise_var(arg.name, arg.line_no)
+                        # PROMISE 按值传参是单消费者移交，不应该在后续被正常读引用（标记已移动），
+                        # 故 consume_promise_var 后跳过默认的 use()，以免重复报错。
+                        continue
+                    else:
+                        raise SonCompileError("独占资源不能按值传参；请使用 AS REF", arg.line_no)
                 if isinstance(arg, ast.VarRef):
                     self.use(arg.name, arg.line_no)
 
