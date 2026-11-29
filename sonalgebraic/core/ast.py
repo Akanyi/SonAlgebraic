@@ -85,6 +85,7 @@ class Program:
 class EntityDef:
     name: str
     fields: list[Declaration]
+    is_public: bool
     line_no: int
 
 

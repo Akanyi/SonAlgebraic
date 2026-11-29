@@ -310,6 +310,9 @@ class CoroutinesMixin(CGenBase):
             elif param.type_spec.name == "ENTITY" and self.type_has_managed_resources(param.type_spec):
                 lines.extend(self.entity_init_lines(field, param.type_spec, 1))
                 lines.extend(self.entity_copy_lines(field, name, param.type_spec, 1))
+            elif param.type_spec.array_size is not None:
+                # 定长数组：深拷贝内容
+                lines.append(f"    memcpy({field}, {name}, sizeof({field}));")
             else:
                 lines.append(f"    {field} = {name};")
         promise = self.next_temp()

@@ -14,7 +14,7 @@
 - [x] 给 `.slib` 加完整性校验：导出签名来自包内源码重新解析，链接的却是包里的二进制，两者不一致时无人发现。
 - [ ] 实现 `.spkg` 二进制 artifact 选择逻辑：target 命中优先二进制，否则 fallback 源码。
 - [ ] 支持 `.spkg` 依赖递归 bundle 和版本冲突诊断。
-- [ ] 完整实现模块级 `PUBLIC` / `PRIVATE` 可见性，覆盖 `SUB`、`CONST`、`ENTITY`。
+- [x] 完整实现模块级 `PUBLIC` / `PRIVATE` 可见性，覆盖 `SUB`、`CONST`、`ENTITY`。
 
 ## P1: 语言能力（native 异步剩余边界）
 
