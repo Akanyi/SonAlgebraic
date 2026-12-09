@@ -107,7 +107,7 @@
 
 输出 `inside=11` 和 `outside=10`——外部的 `counter` 没被动过。
 
-`ENTITY` 按值传参时会复制字符串字段，函数内改动同样不影响外部对象。
+可复制的 `ENTITY` 按值传参时会深拷贝其字符串和符号树字段，函数内改动不影响外部对象。含独占资源的 `ENTITY`、托管句柄和托管容器应通过 `AS REF` 传给子程序。按值传入 `PROMISE OF T` 会转移所有权，详见[异步章节](./12-async.md)。
 
 ## 引用传参 AS REF
 
@@ -185,8 +185,8 @@
 | 修饰符 | 含义 |
 |---|---|
 | `AS PUBLIC` | 可被其他模块通过别名访问 |
-| `AS PRIVATE` | 仅当前文件可见 |
-| 不写 | 等同 `PRIVATE` |
+| `AS PRIVATE` | 仅当前模块可见 |
+| `SUB` 不写可见性 | 等同 `PRIVATE` |
 
 ```basic
 10 SUB helper AS PRIVATE AS VOID
@@ -202,7 +202,7 @@
 110 END
 ```
 
-模块导出规则见[第 7 章](./07-modules.md)。
+模块顶层的 `CONST` 和 `ENTITY` 默认公开，可声明为 `AS PRIVATE`；公开签名不能暴露模块私有实体类型。完整规则见[第 7 章](./07-modules.md)。
 
 ## GOSUB 与标签
 

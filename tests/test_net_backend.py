@@ -8,6 +8,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
@@ -133,7 +134,6 @@ _SOCKET_SOURCE = '''10 USE SYS.NET AS N
 30 USE SYS.STRING AS S
 40 DIM listener AS HANDLE AS TCP_LISTENER AS VAR
 50 DIM client AS HANDLE AS NET_STREAM AS VAR
-60 DIM server AS HANDLE AS NET_STREAM AS VAR
 70 DIM udp_receiver AS HANDLE AS UDP_SOCKET AS VAR
 80 DIM udp_sender AS HANDLE AS UDP_SOCKET AS VAR
 90 DIM udp_connected AS HANDLE AS UDP_SOCKET AS VAR
@@ -147,10 +147,17 @@ _SOCKET_SOURCE = '''10 USE SYS.NET AS N
 170 DIM dns AS STRING AS VAR
 180 DIM ok AS BOOL AS VAR
 190 SUB main AS PUBLIC AS VOID
+191 DIM server AS MANAGED HANDLE AS NET_STREAM
 200 listener = N.TCP_LISTEN("127.0.0.1", 0, 4)
 210 port = N.LOCAL_PORT(listener)
 220 client = N.TCP_CONNECT("127.0.0.1", port, 5000)
 230 server = N.TCP_ACCEPT(listener, 5000)
+231 PRINT F"{N.STREAM_LOCAL_PORT(NULL)}:{N.LAST_ERROR()}"
+233 SCOPE
+234 DIM view AS MANAGED HANDLE AS NET_STREAM
+235 view f= server
+236 PRINT F"{N.STREAM_LOCAL_PORT(view) = port AND port > 0}:{N.LAST_ERROR()}"
+238 .ENDSCOPE
 240 packet = B.HEX_DECODE("004100FF7F80")
 250 sent = N.STREAM_SEND_BUFFER(client, packet, 0, B.LENGTH(packet))
 260 received = N.STREAM_RECV_BUFFER(server, 32)
@@ -160,6 +167,9 @@ _SOCKET_SOURCE = '''10 USE SYS.NET AS N
 300 PRINT F"reply={reply} sent={sent} port={port > 0}"
 310 ok = N.STREAM_CLOSE(server)
 320 ok = N.STREAM_CLOSE(client)
+321 PRINT ok
+322 PRINT N.STREAM_LOCAL_PORT(client)
+323 PRINT N.LAST_ERROR()
 330 ok = N.TCP_LISTENER_CLOSE(listener)
 340 udp_receiver = N.UDP_OPEN()
 350 udp_sender = N.UDP_OPEN()
@@ -187,8 +197,13 @@ _SOCKET_SOURCE = '''10 USE SYS.NET AS N
 
 
 _SOCKET_EXPECTED = [
+    "-1:invalid or closed NET_STREAM handle",
+    "1:",
     "tcp=004100FF7F80 sent=6 peer=127.0.0.1 peer_port=1",
     "reply=pong sent=4 port=1",
+    "1",
+    "-1",
+    "invalid or closed NET_STREAM handle",
     "udp=004100FF7F80 sent=6 peer=127.0.0.1 peer_port=1",
     "udp_text=hello udp dns=1 port=1",
 ]
@@ -261,23 +276,14 @@ def test_posix_net_runtime_compiles_as_strict_c11() -> None:
 70 END
 '''
     with net_temp("sonalgebraic-posix-syntax-") as temp:
-        probe = Path(temp) / "probe.c"
-        probe.write_text("int main(void) { return 0; }\n", encoding="ascii")
-        probe_proc = subprocess.run(
-            ["zig", "cc", "-target", "x86_64-linux-gnu", "-std=c11", "-fsyntax-only", "probe.c"],
-            cwd=temp,
-            text=True,
-            capture_output=True,
-        )
-        if probe_proc.returncode != 0:
-            pytest.skip("当前 Zig 安装无法编译最小 C 探针")
         c_path = Path(temp) / "net.c"
         c_path.write_text(compile_c(source), encoding="utf-8")
         proc = subprocess.run(
-            ["zig", "cc", "-target", "x86_64-linux-gnu", "-std=c11", "-fsyntax-only", "net.c"],
+            ["zig", "cc", "-target", "x86_64-linux-gnu", "-std=c11", "-c", "net.c", "-o", "net.o"],
             cwd=temp,
             text=True,
             capture_output=True,
+            timeout=120,
         )
         assert proc.returncode == 0, proc.stdout + proc.stderr
 
@@ -391,6 +397,117 @@ def test_c_backend_tcp_udp_loopback() -> None:
 def test_native_backend_tcp_udp_loopback() -> None:
     with net_temp("sonalgebraic-socket-native-") as temp:
         assert _run_socket_program(temp, "native") == _SOCKET_EXPECTED
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(sys.platform not in {"win32", "linux"}, reason="需要已知的 IPv4 回环广播路由")
+@pytest.mark.parametrize("backend", [
+    pytest.param("c", marks=requires_c_compiler),
+    pytest.param("native", marks=requires_native_compiler),
+])
+def test_udp_wildcard_receives_ipv4_broadcast(backend: str) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender, net_temp("udp-broadcast-") as temp:
+        sender.bind(("127.0.0.1", 0))
+        sender.settimeout(8)
+        sender_port = sender.getsockname()[1]
+        sender.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        broadcast = "127.255.255.255"
+        if sys.platform == "win32":
+            # Scope the limited broadcast to loopback (IP_UNICAST_IF from ws2ipdef.h).
+            ip_unicast_if = 31
+            loopback = socket.if_nametoindex("loopback_0")
+            sender.setsockopt(socket.IPPROTO_IP, ip_unicast_if, loopback.to_bytes(4, "big"))
+            broadcast = "255.255.255.255"
+
+        source = Path(temp) / "broadcast.sa"
+        source.write_text(f'''10 USE SYS.NET AS N
+20 USE SYS.BINARY AS B
+25 USE SYS.IO AS I
+30 SUB main AS PUBLIC AS VOID
+40 DIM host AS STRING
+60 I.INPUT "", host
+70 DIM receiver AS MANAGED HANDLE AS UDP_SOCKET = N.UDP_OPEN()
+80 IF NOT N.UDP_BIND(receiver, host, 0) THEN
+90 PRINT N.LAST_ERROR()
+100 RETURN
+110 .ENDIF
+120 DIM ready AS MANAGED HANDLE AS UDP_SOCKET = N.UDP_OPEN()
+130 DIM sent AS NUM AS LONG = N.UDP_SEND_TO(ready, "127.0.0.1", {sender_port}, STRING(N.UDP_LOCAL_PORT(receiver)))
+140 PRINT N.UDP_RECV(receiver, 64)
+150 DIM packet AS MANAGED HANDLE AS BUFFER = N.UDP_RECV_BUFFER(receiver, 64)
+160 PRINT B.HEX_ENCODE(packet)
+170 PRINT N.LAST_PEER_HOST()
+180 PRINT N.LAST_PEER_PORT()
+190 .ENDSUB
+200 CALL main
+210 END
+''', encoding="utf-8")
+        exe = source.with_suffix(".exe")
+        build_exe(source, exe, keep_c=False, backend=backend)
+        for host in ("", "0.0.0.0"):
+            with subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    process.stdin.write(host + "\n")
+                    process.stdin.close()
+                    process.stdin = None
+                    port_text, _ = sender.recvfrom(16)
+                    port = int(port_text)
+                    assert port > 0
+                    destination = (broadcast, port)
+                    sender.sendto(b"broadcast", destination)
+                    sender.sendto(b"\x00\xff", destination)
+                    stdout, stderr = process.communicate(timeout=8)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+            assert process.returncode == 0, stderr
+            text, encoded, peer, peer_port = stdout.splitlines()
+            assert (text, encoded, int(peer_port)) == ("broadcast", "00FF", sender_port), host
+            assert peer in ({"127.0.0.1", "::ffff:127.0.0.1"} if not host else {"127.0.0.1"})
+
+
+@pytest.mark.parametrize("backend", [
+    pytest.param("c", marks=requires_c_compiler),
+    pytest.param("native", marks=requires_native_compiler),
+])
+def test_async_accept_records_peer_on_completion(backend: str) -> None:
+    source = '''10 USE SYS.NET AS N
+20 SUB main AS PUBLIC AS VOID
+30 DIM listener AS HANDLE AS TCP_LISTENER
+40 DIM client AS HANDLE AS NET_STREAM
+50 DIM server AS HANDLE AS NET_STREAM
+60 DIM port AS NUM AS LONG
+70 DIM client_port AS NUM AS LONG
+80 listener = N.TCP_LISTEN("127.0.0.1", 0, 4)
+90 port = N.LOCAL_PORT(listener)
+100 client = SYNC N.CONNECT_ASYNC("127.0.0.1", port)
+110 client_port = N.STREAM_LOCAL_PORT(client)
+120 SCOPE
+130 DIM cancelled AS PROMISE OF HANDLE AS NET_STREAM
+140 cancelled = N.ACCEPT_ASYNC(listener)
+150 .ENDSCOPE
+160 PRINT N.LAST_PEER_HOST() = ""
+170 PRINT N.LAST_PEER_PORT() = 0
+180 server = SYNC N.ACCEPT_ASYNC(listener)
+190 PRINT server <> NULL
+200 PRINT N.LAST_PEER_HOST()
+210 PRINT N.LAST_PEER_PORT() = client_port AND client_port > 0
+220 PRINT N.STREAM_CLOSE(server)
+230 PRINT N.STREAM_CLOSE(client)
+240 PRINT N.TCP_LISTENER_CLOSE(listener)
+250 .ENDSUB
+260 CALL main
+270 END
+'''
+    with net_temp(f"sonalgebraic-async-accept-{backend}-") as temp:
+        src = Path(temp) / "accept.sa"
+        exe = src.with_suffix(".exe")
+        src.write_text(source, encoding="utf-8")
+        build_exe(src, exe, keep_c=False, backend=backend)
+        proc = subprocess.run([str(exe)], text=True, capture_output=True, timeout=15)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.splitlines() == ["1", "1", "1", "127.0.0.1", "1", "1", "1", "1"]
 
 
 @requires_c_compiler

@@ -18,7 +18,7 @@ python -m sonalgebraic check examples/showcase/language_tour.sa
 
 ## 全部示例
 
-标记为 **自动** 的程序会自行退出，可在隔离的工作目录中批量运行；**手动** 程序需要输入、桌面交互或网络。两类程序都参与解析与构建检查。模块库通过同目录入口验证。
+标记为 **自动** 的程序会自行退出，可在隔离的工作目录中批量运行；**手动** 程序需要输入、桌面交互或网络。两类程序都参与解析检查，构建检查需满足该示例的构建依赖。模块库通过同目录入口验证。
 
 ### 基础语法 `basics/`
 
@@ -98,6 +98,7 @@ python -m sonalgebraic pack examples/modules/basic/mathlib.sa -o build/mathlib.s
 | [desktop.sa](platform/desktop.sa) | 手动；改写剪贴板并弹出消息框，需要桌面会话 |
 | [gui_hello.sa](platform/gui_hello.sa) | 手动；打开窗口与控件，关闭窗口后退出；POSIX 真窗口需要 GTK 环境 |
 | [gui_callbacks.sa](platform/gui_callbacks.sa) | 手动；`ON_CLICK` 托管按钮回调与 `RUN` 派发，点击 Greet 后关闭窗口；POSIX 真窗口需要 GTK 环境 |
+| [draw_canvas.sa](platform/draw_canvas.sa) | 手动；鼠标移动圆形，缩放窗口查看逻辑画布；按 Esc 或关闭窗口退出。构建需 [SDL3 开发包](../docs/08-stdlib.md#sysdraw-桌面-2d-绘制) |
 
 ### 网络与异步
 
@@ -119,7 +120,7 @@ python -m sonalgebraic pack examples/modules/basic/mathlib.sa -o build/mathlib.s
 ## 维护约定
 
 - 新示例按用途放入子目录，用内容命名；模块项目的入口统一为 `main.sa`，依赖与入口同目录。
-- [catalog.json](catalog.json) 是测试与安装包使用的完整清单：`kind` 区分程序/库，`run` 区分自动/手动/不直接运行，手动项必须说明原因。运行方式不代表后端支持矩阵。
+- [catalog.json](catalog.json) 是测试与安装包使用的完整清单：`kind` 区分程序/库，`run` 区分自动/手动/不直接运行，手动项必须说明原因。可选的 `build_requires` 标记构建依赖（如 `sdl3`）。运行方式不代表后端支持矩阵。
 - 添加或移动 `.sa` 时同步清单、本页及引用路径；新交互/联网示例须显式标成 `manual`，避免无人值守运行挂起。
 - 构建与运行产物放在 `build/` 或临时工作目录，示例目录只保留源码与说明。
 - `python -m pytest -q tests/test_examples.py` 检查清单覆盖、全部源码、双后端构建及自动示例输出；窗口、外网和监听程序只构建，不自动启动。

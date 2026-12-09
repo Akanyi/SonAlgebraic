@@ -6,21 +6,21 @@
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
 import pytest
 
-from conftest import REPO_ROOT, requires_c_compiler
+from conftest import REPO_ROOT, requires_c_compiler, requires_native_compiler
 from sonalgebraic.__main__ import exe_suffix, main as cli_main
 from sonalgebraic.analysis.diagnostics import Diagnostic, diagnostics_to_json, render_diagnostics
 from sonalgebraic.core.errors import SonCompileError
-from sonalgebraic.driver.compiler import check_source_diagnostics, missing_compiler_error
+from sonalgebraic.driver.compiler import build_exe, check_source_diagnostics, missing_compiler_error
 
 
 _MATHLIB = "10 SUB add_two(a AS NUM AS LONG, b AS NUM AS LONG) AS PUBLIC AS NUM AS LONG\n20 RETURN a + b\n30 .ENDSUB\n"
@@ -99,6 +99,32 @@ def test_none_number_diagnostic_shows_the_right_source_line(tmp_path: Path) -> N
     assert "[SA 30]" in err
     assert "PRINT missing" in err
     assert "占位物理行" not in err
+
+
+@pytest.mark.parametrize(
+    ("source_text", "locations"),
+    [
+        (
+            'USE SYS.LINT AS NONE_NUMBER\n50 SUB main AS PUBLIC AS VOID\nPRINT F"broken {x"\n'
+            'ELSE\nPRINT missing\n.ENDSUB\nCALL main\nEND\n',
+            [(3, 30), (4, 40), (5, 50)],
+        ),
+        (
+            '010 SUB main AS PUBLIC AS VOID\n020 ELSE\n030 PRINT missing\n040 .ENDSUB\n050 CALL main\n060 END\n',
+            [(2, 20), (3, 30)],
+        ),
+    ],
+)
+def test_check_json_recovers_without_losing_line_mapping(tmp_path: Path, source_text: str, locations: list[tuple[int, int]]) -> None:
+    source = tmp_path / "broken.sa"
+    source.write_text(source_text, encoding="utf-8")
+
+    code, out, err = _run_cli("check", str(source), "--json")
+
+    assert code == 1 and not err
+    diagnostics = json.loads(out)
+    assert [(entry["line"], entry["sa_line"]) for entry in diagnostics] == locations
+    assert diagnostics[-1]["message"] == "变量未声明: missing"
 
 
 def test_dependency_module_diagnostic_uses_module_physical_line(tmp_path: Path) -> None:
@@ -222,6 +248,58 @@ def test_discard_c_removes_the_generated_project_directory(tmp_path: Path) -> No
 
 
 @requires_c_compiler
+@pytest.mark.parametrize("uses_module", [False, True])
+def test_discard_c_preserves_existing_files(tmp_path: Path, uses_module: bool) -> None:
+    if uses_module:
+        app = _module_project(tmp_path)
+        project_dir = tmp_path / "app-c"
+        project_dir.mkdir()
+        user_file = project_dir / "notes.txt"
+    else:
+        app = tmp_path / "app.sa"
+        app.write_text("10 SUB main AS PUBLIC AS VOID\n20 PRINT 1\n30 .ENDSUB\n40 CALL main\n50 END\n", encoding="utf-8")
+        user_file = tmp_path / "app.c"
+    exe = tmp_path / f"app{exe_suffix()}"
+    user_file.write_text("keep me", encoding="utf-8")
+
+    assert cli_main(["build", str(app), "-o", str(exe), "--discard-c"]) == 0
+    assert user_file.read_text(encoding="utf-8") == "keep me"
+    assert exe.is_file()
+
+
+@requires_c_compiler
+def test_run_resolves_quoted_c_header_from_source_directory(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "helper.h").write_text("static inline long long add_one(long long n) { return n + 1; }\n", encoding="ascii")
+    app = tmp_path / "app.sa"
+    app.write_text(
+        '10 USEC "helper.h" AS H\n20 DECLARE C SUB H.add_one(n AS NUM AS LONG) AS NUM AS LONG\n'
+        '30 SUB main AS PUBLIC AS VOID\n40 PRINT H.add_one(4)\n50 .ENDSUB\n60 CALL main\n70 END\n',
+        encoding="utf-8",
+    )
+
+    assert cli_main(["run", str(app)]) == 0
+    assert capfd.readouterr().out.strip() == "5"
+
+
+@requires_native_compiler
+def test_parallel_native_builds_use_separate_runtime_sources(tmp_path: Path) -> None:
+    plain = tmp_path / "plain.sa"
+    plain.write_text('10 SUB main AS PUBLIC AS VOID\n20 PRINT "plain"\n30 .ENDSUB\n40 CALL main\n50 END\n', encoding="utf-8")
+    symbolic = REPO_ROOT / "examples" / "symbolic" / "fluid_derivatives.sa"
+
+    def build(source: Path) -> Path:
+        exe = tmp_path / f"{source.stem}{exe_suffix()}"
+        return build_exe(source, exe, backend="native").c_path
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        plain_ir, symbolic_ir = pool.map(build, [plain, symbolic])
+
+    deriv_definition = "SaSymbol sa_symbol_deriv(SaSymbol s, const char* var) {"
+    assert deriv_definition not in plain_ir.with_suffix(".runtime.c").read_text(encoding="utf-8")
+    assert deriv_definition in symbolic_ir.with_suffix(".runtime.c").read_text(encoding="utf-8")
+
+
+@requires_c_compiler
 def test_build_keeps_the_project_directory_by_default(tmp_path: Path) -> None:
     app = _module_project(tmp_path)
     exe = tmp_path / "out" / f"app{exe_suffix()}"
@@ -304,13 +382,15 @@ def test_cross_compile_error_names_zig_instead_of_already_installed_gcc() -> Non
     assert "请安装 gcc、clang、tcc" in str(native)
 
 
-@pytest.mark.skipif(shutil.which("zig") is not None, reason="装了 zig 就不会走到这条报错")
-def test_cross_compile_without_zig_reports_the_real_reason(tmp_path: Path) -> None:
+def test_cross_compile_without_zig_reports_the_real_reason(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sonalgebraic.driver import compiler
     from sonalgebraic.packaging.toolchain import host_target
 
     # 目标得对当前平台确定是"交叉"。写死 x86_64-linux-gnu 的话，在 Linux 上它就是
     # 本机 target，gcc 直接编译成功，这条断言永远等不到那句报错。
     cross = "x86_64-windows-gnu" if "windows" not in host_target() else "x86_64-linux-gnu"
+    which = compiler.shutil.which
+    monkeypatch.setattr(compiler.shutil, "which", lambda name: None if name == "zig" else which(name))
 
     source = tmp_path / "hello.sa"
     source.write_text("10 SUB main AS PUBLIC AS VOID\n20 PRINT 1\n30 .ENDSUB\n40 CALL main\n50 END\n", encoding="utf-8")

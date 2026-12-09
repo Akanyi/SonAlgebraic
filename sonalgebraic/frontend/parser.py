@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
 from ..core import ast
 from ..core.errors import SonCompileError
@@ -48,7 +49,7 @@ class Parser:
                 program.uses.append(self.parse_use(line))
                 self.i += 1
             elif _starts_word(upper, "DIM") or _starts_word(upper, "CONST"):
-                program.declarations.append(self.parse_declaration(line))
+                program.declarations.append(self.parse_declaration(line, allow_visibility=True))
                 self.i += 1
             elif upper.startswith("FOR ENTITY"):
                 program.entities.append(self.parse_entity())
@@ -107,9 +108,21 @@ class Parser:
 
     def parse_entity(self) -> ast.EntityDef:
         header = self.advance()
-        match = re.match(rf"^FOR\s+ENTITY\s+AS\s+({_DOTTED_NAME})$", header.text, re.IGNORECASE)
-        if not match:
-            raise SonCompileError("ENTITY 必须写成 `FOR ENTITY AS Name`", header.no)
+        text = header.text.strip()
+        visibility = "PUBLIC"
+        pre_match = re.match(rf"^FOR\s+ENTITY\s+AS\s+(PUBLIC|PRIVATE)\s+AS\s+({_DOTTED_NAME})$", text, re.IGNORECASE)
+        post_match = re.match(rf"^FOR\s+ENTITY\s+AS\s+({_DOTTED_NAME})(?:\s+AS\s+(PUBLIC|PRIVATE))?$", text, re.IGNORECASE)
+        if pre_match:
+            visibility = pre_match.group(1).upper()
+            entity_name = pre_match.group(2)
+        elif post_match:
+            entity_name = post_match.group(1)
+            if post_match.group(2):
+                visibility = post_match.group(2).upper()
+        else:
+            raise SonCompileError("ENTITY 必须写成 `FOR ENTITY AS Name [AS PUBLIC|PRIVATE]`", header.no)
+        if entity_name.upper() in {"PUBLIC", "PRIVATE"}:
+            raise SonCompileError(f"非法 ENTITY 名称: {entity_name}", header.no)
 
         fields: list[ast.Declaration] = []
         while not self.at_end():
@@ -118,7 +131,10 @@ class Parser:
             upper = text.upper()
             if upper == ".ENDENTITY":
                 self.i += 1
-                return ast.EntityDef(match.group(1), fields, header.no)
+                return ast.EntityDef(entity_name, fields, header.no, visibility=visibility)
+            if not text:
+                self.i += 1
+                continue
             if not _starts_word(upper, "DIM"):
                 raise SonCompileError("ENTITY 内部只能包含 DIM 字段声明", line.no)
             fields.append(self.parse_declaration(line))
@@ -133,7 +149,7 @@ class Parser:
 
         if not text or upper.startswith("REM"):
             return ast.NoOp(line.no)
-        if upper in {".ENDSUB", "END IF", ".ENDIF"}:
+        if upper in {".ENDSUB", "END IF", ".ENDIF", "END SCOPE", ".ENDSCOPE"}:
             raise SonCompileError(f"孤立的 `{text}`", line.no)
 
         if _starts_word(upper, "DIM") or _starts_word(upper, "CONST"):
@@ -157,6 +173,8 @@ class Parser:
             return new_sub
         if _starts_word(upper, "TRY"):
             return self.parse_try(line, text)
+        if upper == "SCOPE":
+            return self.parse_scope(line)
         if _starts_word(upper, "IF"):
             return self.parse_if(line, text)
         if _starts_word(upper, "FOR"):
@@ -238,6 +256,18 @@ class Parser:
             return ast.ThrowNew(line.no, new_match.group(1).upper(), parse_expr(new_match.group(2), line.no))
         _validate_name(rest, line.no)
         return ast.ThrowVar(line.no, rest)
+
+    def parse_scope(self, line: SourceLine) -> ast.Scope:
+        body: list[ast.Stmt] = []
+        while not self.at_end():
+            upper = self.peek().text.strip().upper()
+            if upper in {"END SCOPE", ".ENDSCOPE"}:
+                self.i += 1
+                return ast.Scope(line.no, body)
+            if _is_block_terminator(upper) or _starts_word(upper, "SUB") or _starts_word(upper, "ASYNC"):
+                break
+            body.append(self.parse_statement())
+        raise SonCompileError("SCOPE 缺少 END SCOPE 或 .ENDSCOPE", line.no)
 
     def parse_if(self, line: SourceLine, text: str) -> ast.If:
         match = re.match(r"^IF\s+(.+)\s+THEN$", text, re.IGNORECASE)
@@ -373,7 +403,7 @@ class Parser:
         return_type = _parse_type_tokens(ret_match.group(1).upper().split(), line.no)
         return ast.CFunctionDecl(alias, name, params, return_type, line.no)
 
-    def parse_declaration(self, line: SourceLine) -> ast.Declaration:
+    def parse_declaration(self, line: SourceLine, allow_visibility: bool = False) -> ast.Declaration:
         head, expr_text = _split_top_level_equal(line.text, line.no)
         tokens = head.split()
         kind = tokens[0].upper() if tokens else ""
@@ -391,15 +421,33 @@ class Parser:
         _validate_name(name, line.no)
         type_tokens = tokens[2:]
         mutable = kind == "DIM"
+        visibility = "PUBLIC"
 
         if mutable:
-            if len(type_tokens) < 2 or type_tokens[-2].upper() != "AS" or type_tokens[-1].upper() != "VAR":
-                raise SonCompileError("DIM 声明必须以 `AS VAR` 标明可变性", line.no)
-            type_tokens = type_tokens[:-2]
+            if any(t.upper() in {"PUBLIC", "PRIVATE"} for t in type_tokens):
+                raise SonCompileError("DIM 变量不能使用 PUBLIC/PRIVATE 修饰符（全局变量始终为模块私有）", line.no)
+            if len(type_tokens) >= 2 and [token.upper() for token in type_tokens[-2:]] == ["AS", "VAR"]:
+                type_tokens = type_tokens[:-2]
         elif any(t.upper() == "VAR" for t in type_tokens):
             raise SonCompileError("CONST 不能带 `AS VAR`", line.no)
         elif expr_text is None:
             raise SonCompileError("CONST 必须提供初始值", line.no)
+        else:
+            explicit_vis: str | None = None
+            if len(type_tokens) >= 2 and type_tokens[0].upper() == "AS" and type_tokens[1].upper() in {"PUBLIC", "PRIVATE"}:
+                explicit_vis = type_tokens[1].upper()
+                type_tokens = type_tokens[2:]
+            if len(type_tokens) >= 2 and type_tokens[-2].upper() == "AS" and type_tokens[-1].upper() in {"PUBLIC", "PRIVATE"}:
+                if explicit_vis is not None:
+                    raise SonCompileError("CONST 可见性修饰符重复", line.no)
+                explicit_vis = type_tokens[-1].upper()
+                type_tokens = type_tokens[:-2]
+            if any(t.upper() in {"PUBLIC", "PRIVATE"} for t in type_tokens):
+                raise SonCompileError("CONST 可见性修饰符必须写成 `AS PUBLIC` 或 `AS PRIVATE`", line.no)
+            if explicit_vis is not None:
+                if not allow_visibility:
+                    raise SonCompileError("局部 CONST 不能使用 PUBLIC/PRIVATE 可见性修饰符", line.no)
+                visibility = explicit_vis
 
         if array_size is not None and expr_text is not None:
             raise SonCompileError("数组声明暂不支持初始值表达式", line.no)
@@ -408,9 +456,7 @@ class Parser:
             raise SonCompileError("声明缺少类型", line.no)
 
         element_type = _parse_type_tokens(type_tokens[1:], line.no)
-        type_spec = element_type if array_size is None else ast.TypeSpec(
-            element_type.name, element_type.subtype, element_type.inner, array_size, element_type.params
-        )
+        type_spec = element_type if array_size is None else replace(element_type, array_size=array_size)
 
         return ast.Declaration(
             name,
@@ -418,6 +464,7 @@ class Parser:
             mutable,
             parse_expr(expr_text, line.no) if expr_text is not None else None,
             line.no,
+            visibility=visibility,
         )
 
     def parse_sub_header(self, line: SourceLine) -> tuple[str, list[ast.Param], str, ast.TypeSpec, bool]:
@@ -556,7 +603,7 @@ def _after_keyword(text: str, keyword: str) -> str:
 # 不属于自己的终结符都要立刻停手且不消费，由外层块去报「缺少对应终结符」。否则终结符
 # 会被当成普通语句解析，报出来的是「无法解析的语句: .ENDFOR」这种指向无关行的级联噪音，
 # 真正的根因（某个块没闭合）反而一个字都看不到。
-_BLOCK_TERMINATORS = {".ENDSUB", ".ENDFOR", ".ENDWHILE", ".ENDIF", "END IF", "ELSE", ".ENDTRY", ".ENDENTITY", ".ENDENUM"}
+_BLOCK_TERMINATORS = {".ENDSUB", ".ENDFOR", ".ENDWHILE", ".ENDIF", "END IF", ".ENDSCOPE", "END SCOPE", "ELSE", ".ENDTRY", ".ENDENTITY", ".ENDENUM"}
 
 
 def _is_block_terminator(upper: str) -> bool:
@@ -590,11 +637,13 @@ def _read_as_parts(tokens: list[str], line_no: int) -> list[str]:
 _TYPE_DECL_KEYWORDS = frozenset({
     "NUM", "LONG", "DOUBLE", "FLOAT",
     "STRING", "SYMBOL", "ERROR", "CPTR", "BOOL", "VOID",
-    "ENTITY", "HANDLE", "PTR", "TO", "PROMISE", "OF", "AS", "SUB",
+    "ENTITY", "HANDLE", "PTR", "TO", "PROMISE", "OF", "AS", "SUB", "MANAGED", "FILE",
+    "LIST", "MAP",
 })
 # CAST 不接受 PROMISE OF——那是 async 的返回类型，语言里不允许强转过去。
 # 也不接受 SUB：强转出来的签名是假的，经函数引用调用时会按错的 ABI 传参。
-CAST_TYPE_KEYWORDS = _TYPE_DECL_KEYWORDS - {"PROMISE", "OF", "SUB"}
+# 容器同理：强转改不了元素类型，只会把两张不兼容的 ops 表混在一个句柄上。
+CAST_TYPE_KEYWORDS = _TYPE_DECL_KEYWORDS - {"PROMISE", "OF", "SUB", "MANAGED", "FILE", "LIST", "MAP"}
 
 
 def _parse_type_parts(parts: list[str], line_no: int) -> ast.TypeSpec:
@@ -605,6 +654,13 @@ def _parse_type_tokens(tokens: list[str], line_no: int) -> ast.TypeSpec:
     if not tokens:
         raise SonCompileError("声明缺少类型", line_no)
     first = tokens[0].upper()
+    if first == "FILE" and len(tokens) == 1:
+        return ast.TypeSpec("HANDLE", "FILE", managed=True)
+    if first == "MANAGED":
+        inner = _parse_type_tokens(tokens[1:], line_no)
+        if inner.name != "HANDLE" or inner.managed:
+            raise SonCompileError("MANAGED 只能修饰 HANDLE AS Kind", line_no)
+        return replace(inner, managed=True)
     if first == "SUB" or first.startswith("SUB("):
         # 签名里嵌着参数表，调用方按空白切出来的 token 会把括号拆散，拼回去整体再解析。
         return _parse_sub_type(" ".join(tokens), line_no)
@@ -627,6 +683,13 @@ def _parse_type_tokens(tokens: list[str], line_no: int) -> ast.TypeSpec:
         # PROMISE OF <类型>：结果类型放进 inner，与 PTR TO T 同构
         inner = _parse_type_tokens(tokens[2:], line_no)
         return ast.TypeSpec("PROMISE", inner=inner)
+    if first in {"LIST", "MAP"}:
+        # LIST OF T / MAP OF T：元素类型进 inner，和 PROMISE OF T 同构。容器天生托管，
+        # 源码里不写 MANAGED——`HANDLE AS LIST` 那条旧路仍然是手动管理的裸句柄，两者互不相干。
+        if len(tokens) < 3 or tokens[1].upper() != "OF":
+            raise SonCompileError(f"{first} 必须写成 `{first} OF <元素类型>`", line_no)
+        inner = _parse_type_tokens(tokens[2:], line_no)
+        return ast.TypeSpec(first, inner=inner, managed=True)
     if len(tokens) == 1 and first in {"STRING", "SYMBOL", "ERROR", "CPTR", "VOID", "BOOL"}:
         return ast.TypeSpec(first)
     raise SonCompileError("无法识别的类型声明", line_no)
@@ -655,6 +718,13 @@ def _parse_param_list(text: str, line_no: int) -> list[ast.Param]:
         if len(tokens) < 3:
             raise SonCompileError("参数必须写成 `name AS Type ...`", line_no)
         name = tokens[0]
+        array_size = None
+        array_match = re.match(rf"^({_NAME})\[(\d+)\]$", name)
+        if array_match:
+            name = array_match.group(1)
+            array_size = int(array_match.group(2))
+            if array_size <= 0:
+                raise SonCompileError("数组长度必须是正整数", line_no)
         _validate_name(name, line_no)
         type_tokens = tokens[1:]
         by_ref = bool(len(type_tokens) >= 2 and type_tokens[-2].upper() == "AS" and type_tokens[-1].upper() == "REF")
@@ -662,7 +732,9 @@ def _parse_param_list(text: str, line_no: int) -> list[ast.Param]:
             type_tokens = type_tokens[:-2]
         if not type_tokens or type_tokens[0].upper() != "AS":
             raise SonCompileError("参数缺少类型", line_no)
-        params.append(ast.Param(name, _parse_type_tokens(type_tokens[1:], line_no), by_ref, line_no))
+        element_type = _parse_type_tokens(type_tokens[1:], line_no)
+        type_spec = element_type if array_size is None else replace(element_type, array_size=array_size)
+        params.append(ast.Param(name, type_spec, by_ref, line_no))
     return params
 
 

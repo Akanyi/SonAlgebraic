@@ -8,23 +8,24 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ...analysis.semantics import CheckedProgram, Symbol
-from ...analysis.typesys import c_type, callable_symbol_type, is_error, is_handle, is_numeric, is_promise, is_string, is_sub_ptr, is_sub_type, is_symbol, runtime_features_for_program, sub_signature, type_of
+from ...analysis.resource_traits import handle_drop_function
+from ...analysis.typesys import c_type, callable_symbol_type, classify_number_literal, is_cptr, is_error, is_handle, is_managed_resource, is_numeric, is_promise, is_ptr, is_string, is_sub_ptr, is_sub_type, is_symbol, runtime_features_for_program, sub_signature, type_of
 from ...core import ast
 from ...core.errors import SonCompileError
 from ...core.names import entity_c_name, c_ident as make_c_ident, module_symbol_prefix, split_module_member
+from ...core.walk import walk_statements
 
 
 @dataclass
 class AsyncFrameCtx:
-    """一个 ASYNC SUB 的协程帧生成上下文。生成 resume 体前压栈、生成完出栈。
+    """一个 ASYNC SUB 的协程帧生成上下文。
 
-    frame_vars 是提升进帧的变量名集合（参数 + 所有局部，首期无脑全提升）。codegen 的
-    标识符解析（c_value）命中它就把名字重写成 `f-><c_ident>`——这是把同步 codegen 复用
-    到协程体的唯一闸口。resume_points 按源码顺序给每个 AWAIT 分配恢复点编号，最后拼成
-    resume 顶部的 switch 派发表（照抄 GOSUB 的返回地址 switch）。 """
+    frame_vars 按名字和声明身份映射到独立帧字段，兄弟块同名不能复用拥有槽。
+    resume_points 记录挂起后的恢复入口。
+    """
     sub: ast.Subroutine
     frame_type: str
-    frame_vars: set[str]
+    frame_vars: dict[tuple[str, int | None], str]
     resume_points: list[int] = field(default_factory=list)
     # FOR 循环的上界/步长也要提升进帧（按 line_no 记）：循环体含 AWAIT 时，resume 用 goto
     # 跳进体中间，会跳过栈上的上界/步长初始化，留下垃圾值让循环失控。提升进帧才能在挂起—
@@ -61,6 +62,7 @@ class CGenBase:
     sub_gosub_stack: list[bool] = field(default_factory=list)
     sub_gosub_lines_stack: list[list[int]] = field(default_factory=list)
     sub_has_goto_stack: list[bool] = field(default_factory=list)
+    referenced_value_ops: dict[str, ast.TypeSpec] = field(default_factory=dict, init=False)
     # 当 SUB 含 GOSUB 或 GOTO 时，CATCH 的 SaError 变量必须提升到函数作用域：
     # GOSUB 的 RETURN 会 goto 回到 CATCH 块内的返回标签；GOTO 则可能从 CATCH 块内部直接
     # 跳出，跳过块尾的 sa_error_clear。两种情况下若 SaError 是块内自动变量，跳转后对其
@@ -108,7 +110,7 @@ class CGenBase:
             if is_string(type_spec):
                 self.local_resource_stack[-1].append((name, type_spec))
             return
-        if is_string(type_spec) or is_symbol(type_spec) or is_error(type_spec) or is_promise(type_spec) or is_sub_type(type_spec) or (type_spec.name == "ENTITY" and self.type_has_managed_resources(type_spec)):
+        if is_managed_resource(type_spec) or is_string(type_spec) or is_symbol(type_spec) or is_error(type_spec) or is_promise(type_spec) or is_sub_type(type_spec) or (type_spec.name == "ENTITY" and self.type_has_managed_resources(type_spec)):
             self.local_resource_stack[-1].append((name, type_spec))
 
     def unregister_local_resource(self, name: str) -> None:
@@ -145,7 +147,7 @@ class CGenBase:
             return [f"{pad}{source} = (SaError){{0, \"ERR_NONE\", NULL, 0, NULL}};"]
         if type_spec.name == "ENTITY":
             return [f"{pad}memset(&{source}, 0, sizeof({source}));"]
-        if is_promise(type_spec):
+        if is_promise(type_spec) or is_managed_resource(type_spec):
             return [f"{pad}{source} = 0;"]
         return [f"{pad}{source} = NULL;"]
 
@@ -167,7 +169,9 @@ class CGenBase:
                     lines.append(f"{pad}    free({name}[{idx}]);")
                     lines.append(f"{pad}}}")
                 continue
-            if is_string(type_spec):
+            if is_managed_resource(type_spec):
+                lines.append(f"{pad}{handle_drop_function(type_spec)}({name});")
+            elif is_string(type_spec):
                 lines.append(f"{pad}free({name});")
             elif is_symbol(type_spec):
                 lines.append(f"{pad}sa_symbol_free({name});")
@@ -200,6 +204,9 @@ class CGenBase:
                 # callable 是引用计数对象，按值传入只需多持一份计数，不必像 STRING 那样深拷贝
                 lines.append(f"{'    ' * indent}{name} = sa_callable_retain({name});")
                 self.register_local_resource(name, param.type_spec)
+            elif is_promise(param.type_spec):
+                # PROMISE 按值传参即移交所有权给被调方；登记到本帧局部资源，未消费或未 RETURN 时释放
+                self.register_local_resource(name, param.type_spec)
         return lines
 
     def next_temp(self) -> str:
@@ -215,6 +222,8 @@ class CGenBase:
         ctype = self.c_type(param.type_spec)
         if param.by_ref:
             return f"{ctype}* {self.c_ident(param.name)}"
+        if param.type_spec.array_size is not None:
+            return f"const {ctype} {self.c_ident(param.name)}[{param.type_spec.array_size}]"
         return f"{ctype} {self.c_ident(param.name)}"
 
     def call_args_with_prelude(self, name: str, args: list[ast.Expr], params: list[ast.Param] | None = None) -> tuple[list[str], list[str], list[str]]:
@@ -223,19 +232,39 @@ class CGenBase:
         prelude_all: list[str] = []
         cleanup_all: list[str] = []
         values: list[str] = []
+        self.cleanup_stack.append(cleanup_all)
         for arg, param in zip(args, params):
             if param.by_ref:
                 if not isinstance(arg, ast.VarRef):
                     raise SonCompileError(f"REF 参数 {param.name} 必须传入变量", arg.line_no)
                 values.append(f"&({self.c_value(arg.name)})")
                 continue
-            prelude, value, cleanup = self.expr_with_prelude(arg)
+            prelude, value, cleanup = self.expr_with_prelude(arg, param.type_spec)
             prelude_all.extend(prelude)
+            if is_promise(param.type_spec):
+                self.adopt_temp_cleanup(value, param.type_spec, cleanup)
+                if isinstance(arg, ast.VarRef) and self.is_owned_var(arg.name):
+                    temp = self.next_temp()
+                    prelude_all.append(f"SaHandle {temp} = {value};")
+                    prelude_all.extend(self.moved_source_reset_lines(self.c_value(arg.name), param.type_spec, 0))
+                    value = temp
+                else:
+                    temp = self.next_temp()
+                    prelude_all.append(f"SaHandle {temp} = {'0' if isinstance(arg, ast.NullLiteral) else value};")
+                    value = temp
+                for line in self.local_resource_cleanup_lines([(value, param.type_spec)], 0):
+                    cleanup_all.append(line)
             cleanup_all.extend(cleanup)
             if is_handle(param.type_spec) and isinstance(arg, ast.NullLiteral):
                 value = "0"
             values.append(value)
+        self.cleanup_stack.pop()
         return prelude_all, values, cleanup_all
+
+    def adopt_promise_call_args(self, params: list[ast.Param], values: list[str], cleanup: list[str]) -> None:
+        for param, value in zip(params, values):
+            if not param.by_ref and is_promise(param.type_spec):
+                self.adopt_temp_cleanup(value, param.type_spec, cleanup)
 
     def callable_var_type(self, name: str) -> ast.TypeSpec | None:
         """name 是 callable / 函数引用变量时返回其类型。具名 SUB 和 C 函数优先，与语义层的解析顺序一致。"""
@@ -257,10 +286,13 @@ class CGenBase:
         if callee_type is None:
             return None
         signature = sub_signature(callee_type)
-        prelude, values, cleanup = self.call_args_with_prelude(name, args, list(signature.params or ()))
+        call_params = list(signature.params or ())
+        prelude, values, cleanup = self.call_args_with_prelude(name, args, call_params)
         getter = "sa_callable_fn" if is_sub_type(callee_type) else "sa_sub_check"
-        fn = f"{getter}({self.c_value(name)}, {line_no}, \"{self.current_sub_name()}\")"
-        call = f"(({self.sub_fn_cast(signature)}){fn})({', '.join(values)})"
+        fn_ptr = self.next_temp()
+        prelude.append(f"SaSubFn {fn_ptr} = {getter}({self.c_value(name)}, {line_no}, \"{self.current_sub_name()}\");")
+        self.adopt_promise_call_args(call_params, values, cleanup)
+        call = f"(({self.sub_fn_cast(signature)}){fn_ptr})({', '.join(values)})"
         return prelude, call, cleanup, signature.inner or ast.TypeSpec("VOID")
 
     def resolve_called_sub(self, name: str) -> ast.Subroutine:
@@ -296,6 +328,7 @@ class CGenBase:
         prelude_all: list[str] = []
         cleanup_all: list[str] = []
         values: list[str] = []
+        self.cleanup_stack.append(cleanup_all)
         for arg, param in zip(args, c_func.params):
             if param.by_ref:
                 if not isinstance(arg, ast.VarRef):
@@ -308,6 +341,7 @@ class CGenBase:
             prelude_all.extend(prelude)
             cleanup_all.extend(cleanup)
             values.append(self.c_cast_arg(value, param.type_spec, self.type_of(arg)))
+        self.cleanup_stack.pop()
         return prelude_all, values, cleanup_all
 
     def c_cast_arg(self, value: str, param_type: ast.TypeSpec, arg_type: ast.TypeSpec) -> str:
@@ -339,7 +373,8 @@ class CGenBase:
             return None
         alias, member = split
         module = self.checked.external_modules.get(alias)
-        if module and member.lower() in module.consts:
+        const = module.consts.get(member.lower()) if module else None
+        if module and const is not None and const.visibility == "PUBLIC":
             return f"{module_symbol_prefix(module.module)}_const_{member.lower()}"
         return None
 
@@ -378,6 +413,23 @@ class CGenBase:
             return '""'
         return "0"
 
+    def zero_init_value(self, type_spec: ast.TypeSpec) -> str:
+        """声明这个类型的变量时那个「还没持有任何东西」的初值。
+
+        和 default_value 不是一回事：那个给的是能当返回值用的现成值（STRING 给静态空串），
+        这个给的是等着被写入的空槽。两者对 STRING 恰好相反——`""` 不能 free，NULL 不能 PRINT。
+        所以零初始化之后必须有人负责填上有效值：声明处紧跟一行 sa_strdup("")，容器取值靠
+        runtime 写入、只在失败路径上补。顺序反过来就会漏掉先填进去那一份。
+        """
+        if is_error(type_spec):
+            return '{0, "ERR_NONE", NULL, 0, NULL}'
+        if type_spec.name == "ENTITY":
+            return "{0}"
+        if (is_string(type_spec) or is_cptr(type_spec) or is_ptr(type_spec)
+                or is_symbol(type_spec) or is_sub_type(type_spec)):
+            return "NULL"
+        return "0"
+
     def c_unary_op(self, op: str) -> str:
         return {"NOT": "!", "BNOT": "~"}.get(op, op)
 
@@ -409,7 +461,7 @@ class CGenBase:
         return self.c_ident(decl.name)
 
     def is_exported_const(self, decl: ast.Declaration) -> bool:
-        return bool(self.module_name and not decl.mutable)
+        return bool(self.module_name and not decl.mutable and decl.visibility == "PUBLIC")
 
     def sub_c_name(self, name: str) -> str:
         if self.module_name and self.is_public_sub_name(name):
@@ -479,7 +531,7 @@ class CGenBase:
     def runtime_features(self) -> set[str]:
         return runtime_features_for_program(self.checked.program, self.checked.uses)
 
-    def runtime_feature_defines(self) -> list[str]:
+    def runtime_feature_defines(self, features: set[str]) -> list[str]:
         macros = {
             "net": "#define SA_ENABLE_NET",
             "tls": "#define SA_ENABLE_TLS",
@@ -488,14 +540,12 @@ class CGenBase:
             "binary": "#define SA_ENABLE_BINARY",
             "list": "#define SA_ENABLE_LIST",
             "map": "#define SA_ENABLE_MAP",
+            "container": "#define SA_ENABLE_CONTAINER",
             "gui": "#define SA_ENABLE_GUI",
+            "draw": "#define SA_ENABLE_DRAW",
             "async": "#define SA_ENABLE_ASYNC",
         }
-        return [macros[feature] for feature in sorted(self.runtime_features()) if feature in macros]
-
-    def runtime_feature_prefix(self) -> str:
-        defines = self.runtime_feature_defines()
-        return "" if not defines else "\n".join(defines) + "\n"
+        return [macros[feature] for feature in sorted(features) if feature in macros]
 
     def source_comment(self, line_no: int, indent: int) -> str:
         source = self.source_lines.get(line_no)
@@ -519,8 +569,16 @@ def c_string(value: str) -> str:
 
 
 def c_number(value: str) -> str:
-    """SA 数字字面量转 C：去掉下划线分隔符。C11 原生支持十六进制和科学计数法。"""
-    return value.replace("_", "")
+    raw = value.replace("_", "")
+    if classify_number_literal(raw).subtype != "LONG":
+        return raw
+    if raw.lower().startswith("0x"):
+        return f"((long long){raw}ULL)"
+    # SA 的十进制前导零不表示八进制，LONG 运算也不能先用 C 的 int 算完再转换。
+    raw = raw.lstrip("0") or "0"
+    if len(raw) > 19 or (len(raw) == 19 and raw > "9223372036854775807"):
+        return f"((long long){raw}ULL)"
+    return f"{raw}LL"
 
 
 def c_comment_text(value: str) -> str:
@@ -528,59 +586,12 @@ def c_comment_text(value: str) -> str:
 
 
 def stmt_has_gosub(stmt: ast.Stmt) -> bool:
-    if isinstance(stmt, ast.Gosub):
-        return True
-    if isinstance(stmt, ast.If):
-        in_body = any(stmt_has_gosub(inner) for inner in stmt.body)
-        in_elifs = any(stmt_has_gosub(inner) for branch in stmt.elifs for inner in branch.body)
-        in_else = any(stmt_has_gosub(inner) for inner in stmt.else_body)
-        return in_body or in_elifs or in_else
-    if isinstance(stmt, ast.TryCatch):
-        return any(stmt_has_gosub(inner) for branch in stmt.catches for inner in branch.body)
-    if isinstance(stmt, ast.ForLoop | ast.WhileLoop):
-        return any(stmt_has_gosub(inner) for inner in stmt.body)
-    return False
+    return any(isinstance(inner, ast.Gosub) for inner in walk_statements([stmt]))
 
 
 def stmt_has_goto(stmt: ast.Stmt) -> bool:
-    # 保守判定：SUB 内任意位置（含嵌套块、CATCH 块内）出现 GOTO，就认为存在跨块跳转风险，
-    # 据此把 CATCH 变量提升到函数作用域并在 SUB 末尾兜底清理。
-    if isinstance(stmt, ast.Goto):
-        return True
-    if isinstance(stmt, ast.If):
-        in_body = any(stmt_has_goto(inner) for inner in stmt.body)
-        in_elifs = any(stmt_has_goto(inner) for branch in stmt.elifs for inner in branch.body)
-        in_else = any(stmt_has_goto(inner) for inner in stmt.else_body)
-        return in_body or in_elifs or in_else
-    if isinstance(stmt, ast.TryCatch):
-        return any(stmt_has_goto(inner) for branch in stmt.catches for inner in branch.body)
-    if isinstance(stmt, ast.ForLoop | ast.WhileLoop):
-        return any(stmt_has_goto(inner) for inner in stmt.body)
-    return False
+    return any(isinstance(inner, ast.Goto) for inner in walk_statements([stmt]))
 
 
 def stmt_gosub_lines(stmt: ast.Stmt) -> list[int]:
-    if isinstance(stmt, ast.Gosub):
-        return [stmt.line_no]
-    if isinstance(stmt, ast.If):
-        lines: list[int] = []
-        for inner in stmt.body:
-            lines.extend(stmt_gosub_lines(inner))
-        for branch in stmt.elifs:
-            for inner in branch.body:
-                lines.extend(stmt_gosub_lines(inner))
-        for inner in stmt.else_body:
-            lines.extend(stmt_gosub_lines(inner))
-        return lines
-    if isinstance(stmt, ast.TryCatch):
-        lines: list[int] = []
-        for branch in stmt.catches:
-            for inner in branch.body:
-                lines.extend(stmt_gosub_lines(inner))
-        return lines
-    if isinstance(stmt, ast.ForLoop | ast.WhileLoop):
-        lines: list[int] = []
-        for inner in stmt.body:
-            lines.extend(stmt_gosub_lines(inner))
-        return lines
-    return []
+    return [inner.line_no for inner in walk_statements([stmt]) if isinstance(inner, ast.Gosub)]

@@ -56,22 +56,13 @@ def diagnostic_from_compile_error(error: SonCompileError, source_text: str | Non
 
 def physical_line_for_sa(source_text: str, sa_line: int) -> int | None:
     """SA 逻辑行号 → 文件物理行号（1-based），定位不到返回 None。"""
-    lines = source_text.splitlines()
-    for index, line in enumerate(lines, 1):
-        match = _NUMBERED_LINE_RE.match(line)
-        if match and int(match.group(1)) == sa_line:
-            return index
-
-    # NONE_NUMBER 源码里的 SA 行号是编译前自动补的，文件里根本不存在这些数字。
-    # 直接跑一遍同一套补号逻辑再找：apply_lint_source 逐行改写，行数一一对应，
-    # 命中行的下标就是原文件的物理行号。
+    # NONE_NUMBER 会重写原有编号。必须先补号，不能优先匹配原文中碰巧同号的行。
     try:
-        numbered = apply_lint_source(source_text)
+        source_text = apply_lint_source(source_text)
     except SonCompileError:
-        return None
-    if numbered is source_text:
-        return None
-    for index, line in enumerate(numbered.splitlines(), 1):
+        # lint 指令本身出错后，恢复阶段仍可能在原有编号上找到其他错误。
+        pass
+    for index, line in enumerate(source_text.splitlines(), 1):
         match = _NUMBERED_LINE_RE.match(line)
         if match and int(match.group(1)) == sa_line:
             return index

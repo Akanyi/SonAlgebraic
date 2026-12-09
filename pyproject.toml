@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sonalgebraic"
-version = "0.2.1"
+version = "0.3.0"
 description = "SonAlgebraic：强制行号的小语言，稳定 C 后端与实验 native/LLVM 后端平行开发"
 requires-python = ">=3.10"
 dependencies = [
     "jinja2>=3.1",
     "pydantic>=2.0",
+    "tomli>=2.0; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]

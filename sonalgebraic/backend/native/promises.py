@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from ...analysis.typesys import is_handle, is_promise, is_string
+from ...analysis.typesys import is_handle, is_managed_resource, is_promise, is_string
 from ...core import ast
 from ...core.errors import SonCompileError
 from .base import LLVMValue, NativeGenBase
@@ -33,6 +33,7 @@ class PromiseMixin(NativeGenBase):
     def async_call_expr(self, sub: ast.Subroutine, args: list[ast.Expr], name: str, c_abi: bool = False) -> LLVMValue:
         """name 是已解析的函数符号、不含 _start；本地 ABI 与外部 C ABI 在实参处区分。"""
         values = self.call_args(sub, args, c_abi=c_abi)
+        self.adopt_promise_arguments(sub.params, values)
         promise_type = ast.TypeSpec("PROMISE", inner=sub.return_type)
         start = f"{name}_start"
         if self.promise_needs_throw_cleanup():
@@ -42,25 +43,16 @@ class PromiseMixin(NativeGenBase):
             result = self.next_temp()
             self.emit(f"  {result} = call i64 @{start}({', '.join(values)})")
             value = LLVMValue("i64", result, promise_type)
-        self.adopt_promise_arguments(sub.params, values)
         self.register_temp_cleanup(value.value, promise_type)
         return value
 
-    def adopt_promise_arguments(self, params, values: list[str], result: LLVMValue | None = None) -> None:
-        # 等全部实参求完且调用成功后才移交；后续实参抛错时，前面的 Promise 仍可回收。
-        # async start 接管参数；同步 SUB 的参数是借用，仅返回原句柄时移交给返回值。
-        if result is not None and not is_promise(result.type_spec or ast.TypeSpec("VOID")):
-            return
+    def adopt_promise_arguments(self, params, values: list[str]) -> None:
+        # 等全部实参求完后移交所有权给被调方（async _start 存入协程帧，同步 SUB 登记为帧局部资源）；
+        # 若后续实参求值抛错，前面已求出的 Promise 仍在 temp_cleanup 中被回收。
         for param, value in zip(params, values):
             if not param.by_ref and is_promise(param.type_spec):
                 handle = value.split(" ", 1)[1]
-                if self.adopt_temp_cleanup(handle, param.type_spec) and result is not None:
-                    # pass(a, b) 可能返回任意一个参数，也可能返回新任务；未返回的临时照常释放。
-                    same, unused = self.next_temp(), self.next_temp()
-                    self.emit(f"  {same} = icmp eq i64 {handle}, {result.value}")
-                    self.emit(f"  {unused} = select i1 {same}, i64 0, i64 {handle}")
-                    self.use_runtime("sa_promise_release")
-                    self.emit(f"  call void @sa_promise_release(i64 {unused})")
+                self.adopt_temp_cleanup(handle, param.type_spec)
 
     def promise_needs_throw_cleanup(self) -> bool:
         # resume 的最外层 landing pad 会 reject 并统一清帧；再加同步垫会重复析构帧字段。
@@ -73,6 +65,9 @@ class PromiseMixin(NativeGenBase):
         promise = self.expr(expr.operand)
         promise_type = self.type_of_expr(expr.operand)
         self.adopt_temp_cleanup(promise.value, promise_type)
+        if isinstance(expr.operand, ast.VarRef) and self.is_owned_var(expr.operand.name):
+            ptr, _ = self.varref_ptr(expr.operand.name, expr.operand.line_no)
+            self.emit(f"  store i64 0, ptr {ptr}")
         # start 已复制实参。take 失败会 longjmp，必须在驱动/取值前释放这些临时量，
         # 同时保留外层表达式仍在使用的临时值（例如拼接表达式的左操作数）。
         if self.temp_cleanup:
@@ -143,6 +138,6 @@ class PromiseMixin(NativeGenBase):
             value = self.truthy(value)
         elif inner.name == "NUM" and inner.subtype == "FLOAT":
             value = self.cast_to_float(value)
-        if is_string(inner):
+        if is_string(inner) or is_managed_resource(inner):
             self.register_temp_cleanup(value.value, inner)
         return value

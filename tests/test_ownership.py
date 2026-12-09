@@ -112,14 +112,14 @@ def test_rejects_value_types() -> None:
     expect_error(_main("20 DIM a AS HANDLE AS FILE AS VAR\n30 DIM b AS HANDLE AS FILE AS VAR\n40 a f= b"), "只适用于 STRING / SYMBOL / ERROR")
 
 
-def test_rejects_arrays_and_promises() -> None:
+def test_rejects_arrays_and_accepts_promises() -> None:
     expect_error(_main("20 DIM a[2] AS STRING AS VAR\n30 DIM b[2] AS STRING AS VAR\n40 a m= b"), "只适用于 STRING / SYMBOL / ERROR")
-    expect_error(
+    # PROMISE 移动是合法的
+    check_program(parse_program(
         "5 ASYNC SUB f() AS NUM AS LONG\n6 RETURN 1\n7 .ENDSUB\n" + _main(
             "20 DIM p AS PROMISE OF NUM AS LONG AS VAR\n30 DIM q AS PROMISE OF NUM AS LONG AS VAR\n40 p m= q"
-        ),
-        "只适用于 STRING / SYMBOL / ERROR",
-    )
+        )
+    ))
 
 
 def test_rejects_entity_without_managed_fields() -> None:
@@ -135,9 +135,20 @@ def test_rejects_type_mismatch() -> None:
     expect_error(_main("20 DIM a AS STRING AS VAR\n30 DIM b AS SYMBOL AS VAR\n40 a m= b"), "两侧类型必须完全一致")
 
 
-def test_rejects_expression_or_field_path_as_source() -> None:
+def test_rejects_expression_as_source() -> None:
     expect_error(_main('20 DIM a AS STRING AS VAR\n30 a m= "lit"'), "右侧必须是一个变量")
-    expect_error(_BOX + _main("20 DIM a AS STRING AS VAR\n30 DIM b AS ENTITY AS Box AS VAR\n40 a m= b.text"), "右侧必须是一个变量")
+
+
+def test_accepts_field_path_as_move_source_and_tracks_moved_field() -> None:
+    body = (
+        '20 DIM a AS STRING AS VAR\n30 DIM b AS ENTITY AS Box AS VAR\n'
+        '40 b.text = "owned"\n50 a m= b.text\n60 PRINT a\n70 PRINT b.n'
+    )
+    source = _BOX + _main(body)
+    check_program(parse_program(source))
+    c_text = compile_user_c(source)
+    assert "sa_a = sa_b.text;\n    sa_b.text = NULL;" in c_text
+    expect_error(_BOX + _main(body + "\n80 PRINT b.text"), "已被 m= 移走: b.text")
 
 
 def test_rejects_self_assign() -> None:
@@ -376,9 +387,10 @@ def test_native_ir_move_stores_null_and_borrow_skips_free() -> None:
     ir = generate_native_llvm_ir(check_program(parse_program(_main(
         "20 DIM a AS STRING AS VAR\n30 DIM b AS STRING AS VAR\n40 a m= b\n50 DIM v AS STRING AS VAR\n60 v f= a\n70 PRINT v"
     ))))
-    assert "store ptr null, ptr %sa_b.addr" in ir
+    reset_source = "store ptr zeroinitializer, ptr %sa_b.addr"
+    assert reset_source in ir
     # v 只在借用前 free 过一次（初始空串），函数尾不再 free
-    tail = ir[ir.find("store ptr null, ptr %sa_b.addr"):]
+    tail = ir[ir.find(reset_source):]
     loads_of_v = [line for line in tail.splitlines() if "load ptr, ptr %sa_v.addr" in line]
     frees = tail.count("call void @free(")
     # 尾部清理：a、b 各一次 + 借用前 v 一次 = 3，借用后 v 不再释放

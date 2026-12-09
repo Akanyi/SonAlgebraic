@@ -12,6 +12,7 @@
 - [导出规则](#导出规则)
 - [循环依赖](#循环依赖)
 - [链接依赖的递归汇总](#链接依赖的递归汇总)
+- [声明项目依赖](#声明项目依赖)
 - [打包分发](#打包分发)
 
 ## USE 语法
@@ -45,11 +46,11 @@ USE <模块路径> AS <别名>
 | | 内置 `SYS.*` | 用户模块 |
 |---|---|---|
 | 来源 | 编译器内建 | 你写的 `.sa` 文件 / `.slib` / `.spkg` |
-| 编译方式 | 编译期直接 lowering | 分离编译成独立的 C 文件 |
-| 产物 | 无独立符号，无头文件 | `sa_user_<模块>.h` + `sa_user_<模块>.c` |
+| 编译方式 | 编译期直接 lowering | 源码分离编译，匹配的预编译库可直接链接 |
+| 产物 | 无独立符号，无头文件 | `sa_user_<模块>.h` 配合生成的 C 文件或预编译库 |
 | 符号命名 | 直接落到 runtime 函数或 C 标准库 | `sa_mod_<模块>_*` 前缀 |
 
-内置模块共 11 个：`SYS.MATH`、`SYS.IO`、`SYS.STRING`、`SYS.NET`、`SYS.FILE`、`SYS.DESKTOP`、`SYS.BINARY`、`SYS.LIST`、`SYS.MAP`、`SYS.GUI`、`SYS.LINT`。它们的 API 见[第 8 章](./08-stdlib.md)。
+内置模块共 12 个：`SYS.MATH`、`SYS.IO`、`SYS.STRING`、`SYS.NET`、`SYS.FILE`、`SYS.DESKTOP`、`SYS.BINARY`、`SYS.LIST`、`SYS.MAP`、`SYS.GUI`、`SYS.DRAW`、`SYS.LINT`。它们的 API 见[第 8 章](./08-stdlib.md)。
 
 内置模块的调用被编译期直接翻译掉。`M.PI` 变成字面量，`M.POW(x, y)` 变成 C 的 `pow(x, y)`，`S.LENGTH(s)` 变成 runtime 的 `sa_str_length(s)`。**不会**生成 `sa_sys_math.h` 这类头文件，别名只活在编译期的符号表里。
 
@@ -62,10 +63,10 @@ USE <模块路径> AS <别名>
 1. **当前源码目录下的 `.sa` 文件**
    - `USE MATHLIB AS LIB` → 找 `mathlib.sa`
    - `USE DATA.MODELS AS DATA` → 优先 `data/models.sa`，回退 `data_models.sa`
-2. **同名 `.slib` 包**——如 `mathlib.slib` 或 `data/models.slib`
-3. **`--pkg` 传入的 `.spkg` 包内模块**——按包的 `module_to_package` 映射查找
+2. **同名 `.slib` 包**——如 `mathlib.slib`，分层模块同样优先 `data/models.slib`，回退 `data_models.slib`
+3. **`--pkg` 或项目配置提供的 `.spkg` 包内模块**——按包的 `module_to_package` 映射查找
 
-模块名大小写不敏感，文件名按小写查找。
+模块名大小写不敏感，文件名按小写查找。包外引用子模块时使用全名，例如 `USE MYLIB.MATH AS M`；包内的 `USE MATH AS M` 优先解析为同包的 `MYLIB.MATH`（若包中有该模块）。
 
 ## 命名空间是强制的
 
@@ -109,17 +110,19 @@ python -m sonalgebraic run examples/modules/basic/main.sa
 
 ## 导出规则
 
-模块里只有标记为 `AS PUBLIC` 的东西对外可见：
+模块支持在 `SUB`、顶层 `CONST` 和 `FOR ENTITY` 上使用 `AS PUBLIC` / `AS PRIVATE` 控制可见性：
 
 | 声明 | 导出结果 |
 |---|---|
 | `SUB ... AS PUBLIC` | 进模块头文件，外部可调用 |
-| `CONST` | 导出为 `extern` 常量 |
-| `FOR ENTITY` | 导出为 C `typedef struct` |
 | `SUB ... AS PRIVATE` 或不写 | 模块私有 |
-| `DIM` 全局变量 | 模块私有，**不导出** |
+| `CONST ... AS PUBLIC` 或不写 | 导出为 `extern` 常量 |
+| `CONST ... AS PRIVATE` | 模块私有，生成为 `static` 存储 |
+| `FOR ENTITY AS Name [AS PUBLIC]` | 导出为 C `typedef struct` |
+| `FOR ENTITY AS Name AS PRIVATE` | 模块私有，不进入模块头文件 |
+| `DIM` 全局变量 | 模块私有，**不导出**（不支持 `PUBLIC`/`PRIVATE` 修饰符） |
 
-当前的跨模块导出是最小可用集：模块级可见性控制和更复杂的跨模块 `ENTITY` ABI 生命周期还没做。
+`PUBLIC` 导出的子程序、常量和实体字段不能公开引用当前模块的 `PRIVATE ENTITY`。跨模块 `ENTITY` 目前主要面向 C 后端，native 后端的跨 C ABI 聚合布局仍在推进中。
 
 ## 循环依赖
 
@@ -135,19 +138,34 @@ python -m sonalgebraic run examples/modules/basic/main.sa
 
 出于安全考虑，`USELIB` 的值会进入 C 编译器命令行，而它可能来自第三方包的源码，所以只接受纯库名（字母数字和 `_ . + -`）以及不以 `-` 开头的库文件路径。`USELIB "-fplugin=./evil.so"` 这种会被当成编译器选项、在构建期加载任意插件的写法直接报错。
 
+依赖模块使用 `SYS.DRAW` 绘制时，最终可执行文件也需要[按目标配置 SDL3](./01-getting-started.md#可选的-sdl3-开发包)。这类模块可以作为源码包或静态包分发。
+
+## 声明项目依赖
+
+单文件构建可以重复传 `--pkg`，例如 `sonc check app.sa --pkg deps/mathlib.spkg`。项目可把依赖放进 `sonalgebraic.toml`：
+
+```toml
+[dependencies]
+mathlib = { path = "deps/mathlib.spkg", version = "^1.2.0" }
+```
+
+`path` 相对于配置文件所在目录，`version` 用于检查包的版本，可以单独写成 `mathlib = "^1.2.0"`，也可以用 `{ path = "deps/mathlib.spkg" }` 只指定路径。未指定路径时，先在 `--pkg` 提供的包里查找同名包，再依次查项目根目录、`deps/`、`packages/` 下的 `mathlib.spkg`。未指定路径且没有对应的 `.spkg` 时，项目根目录或 `src/` 下的同名 `.sa` / `.slib` 也能满足依赖。版本检查针对 `.spkg`，所有依赖都从本地解析。
+
+版本约束支持精确版本、`^`、`~` 和比较式，例如 `">=1.2.0, <2.0.0"`。同名包版本冲突或多个包提供同名模块时，检查、构建和打包会报错。
+
 ## 打包分发
 
 模块可以打包成两种格式分发：
 
 | 格式 | 定位 | 规范 |
 |---|---|---|
-| `.slib` | 单模块库包，根模块 + 其递归依赖的用户模块 | [第 10 章](./10-slib-format.md) |
-| `.spkg` | 多模块自包含包，可视为多个 `.slib` 的聚合 | [第 11 章](./11-spkg-format.md) |
+| `.slib` | `sonc slib` 打包一个根模块及其递归依赖，保留 SA 源码与生成的 C 接口，可附带静态库或动态库 | [第 10 章](./10-slib-format.md) |
+| `.spkg` | `sonc pack` 打包一个或多个模块，可递归收入依赖包，可附带目标平台二进制或用 `--no-source` 省略根包源码 | [第 11 章](./11-spkg-format.md) |
 
-两者都是 zip 包，内含 `manifest.json`、SA 源码副本、生成的 C 产物，以及可选的目标平台静态/动态库。打包命令见根 [README](../README.md#打包-slib) 的 CLI 章节。
+两种格式都是带 `manifest.json` 的 zip 包。构建时优先选用与 `--target` 匹配的预编译库；没有匹配的二进制时，使用包内可编译的源码，或在缺少源码时报出可用目标。
 
-两种格式解包时都会校验 `manifest.json` 里 `hashes` 声明的 sha256，并做反查——实际参与编译的每个源文件都必须被 `hashes` 覆盖，省掉条目或把 `hashes` 留空都不能绕过。`.slib` 从格式版本 3 起要求 `hashes` 必填，v1 / v2 存量包会警告跳过校验。
+两种包都会核对 `hashes` 中声明的 SHA-256 摘要，并检查参与编译、链接的文件是否有对应条目。`.slib` 格式 v3 还要求所有模块的 `export_hashes`，从包内源码重新提取导出接口核对；`sonc check` 也会报告校验失败。没有文件摘要的 v1 / v2 `.slib` 仍可加载，但会给出警告；缺少接口摘要的旧 v3 包须[重新打包](./10-slib-format.md#版本与兼容性)。
 
 `.spkg` 另有一组解包安全检查：拒绝绝对路径 / `..` / 冒号 / 反斜杠绕过（zip 路径穿越），拒绝 Windows 保留设备名（`CON` / `NUL` / `COM1`，含带扩展名的 `NUL.sa`）。
 
-> 两种包都**没有签名机制**。hash 清单挡得住换掉某个成员这类局部篡改和传输损坏，挡不住整份 manifest 被重写。引用来源不明的包之前请自行确认。
+> 摘要可用于发现包内容损坏或不一致；两种格式都没有发布者签名。

@@ -496,7 +496,6 @@ def test_native_managed_snapshots_and_exact_cancellation(lifecycle: str, opt: st
 @requires_wrap
 @pytest.mark.parametrize("cancel", [False, True])
 def test_native_error_parameter_snapshot_through_internal_abi(cancel: bool) -> None:
-    # 前端目前拒绝 ERROR 按值实参表达式；桥接只负责将 C 指针装载为 native 内部聚合值。
     source = _numbered('''
 USEC <stdlib.h> AS P
 DECLARE C SUB P.check_error(value AS ERROR AS REF) AS VOID
@@ -509,19 +508,14 @@ CALL P.check_error(err)
 PRINT err
 RETURN 7
 .ENDSUB
+SUB launch(original AS ERROR AS REF) AS PUBLIC AS PROMISE OF NUM AS LONG
+RETURN worker(original)
+.ENDSUB
 SUB main AS PUBLIC AS VOID
 .ENDSUB
 CALL main
 END
 ''')
-    bridge = '''
-define i64 @sa_error_probe_start(ptr %original) {
-entry:
-  %value = load %SaError, ptr %original
-  %promise = call i64 @sa_worker_start(%SaError %value)
-  ret i64 %promise
-}
-'''
     action = '''
         SaCoroBase* frame = resume_queued(p);
         assert(frame && frame->state > 0);
@@ -532,18 +526,18 @@ entry:
         sa_promise_release(p);
     '''
     proc = _wrapped_run(source, _SNAPSHOT_HELPERS + '''
-        extern SaHandle sa_error_probe_start(SaError*);
+        extern SaHandle sa_launch(SaError*);
         int main(void) {
             SaError original = {0};
             seed_error(&original);
-            SaHandle p = sa_error_probe_start(&original);
+            SaHandle p = sa_launch(&original);
             mutate_error(&original);
             sa_error_clear(&original);
     ''' + action + '''
             check_clean();
             return 0;
         }
-    ''', extra_ir=bridge)
+    ''')
     _assert_clean(proc)
     assert proc.stdout.splitlines() == ([] if cancel else ["original error"])
 

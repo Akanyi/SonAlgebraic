@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from ...analysis.typesys import callable_symbol_type, classify_number_literal, is_bool, is_error, is_handle, is_null, is_numeric, is_ptr, is_string, is_sub_ptr, is_sub_type, is_symbol, resolve_builtin_const, sub_ref_type, sub_signature
+from ...analysis.typesys import callable_symbol_type, classify_number_literal, is_bool, is_error, is_handle, is_managed_container, is_null, is_numeric, is_ptr, is_string, is_sub_ptr, is_sub_type, is_symbol, resolve_builtin_const, sub_ref_type, sub_signature
 from ...core import ast
 from ...core.errors import SonCompileError
 from .base import LLVMValue, NativeGenBase, llvm_double_literal, llvm_int_literal
@@ -17,6 +17,10 @@ class ExprsMixin(NativeGenBase):
         for block in cleanup:
             names = {name: self.next_temp() for name in re.findall(r"(?m)^\s*(%[A-Za-z_][A-Za-z_0-9.]*)\s*=", block)}
             self.emit(re.sub(r"%[A-Za-z_][A-Za-z_0-9.]*", lambda match: names.get(match[0], match[0]), block))
+
+    def pending_temp_cleanup(self) -> list[str]:
+        # 短路分支有自己的临时量列表；异常离开整个表达式时也要释放外层列表。
+        return [line for group in reversed(self.temp_cleanup) for line in group]
 
     def lvalue_ptr(self, expr: ast.Expr) -> str:
         if isinstance(expr, ast.VarRef):
@@ -77,8 +81,8 @@ class ExprsMixin(NativeGenBase):
         if value.type_name == "ptr" and self.is_string_type(value.type_spec):
             self.emit(f"  call void @sa_sb_append(ptr {builder}, ptr {value.value})")
             return
-        if value.type_name == "ptr" and is_error(value.type_spec or ast.TypeSpec("VOID")):
-            self.emit(f"  call void @sa_sb_append(ptr {builder}, ptr {self.error_message_ptr(value.value)})")
+        if is_error(value.type_spec or ast.TypeSpec("VOID")):
+            self.emit(f"  call void @sa_sb_append(ptr {builder}, ptr {self.error_message(value)})")
             return
         if value.type_name == "ptr" and is_symbol(value.type_spec or ast.TypeSpec("VOID")):
             piece = self.next_temp()
@@ -132,7 +136,7 @@ class ExprsMixin(NativeGenBase):
         return values
 
     def wrap_call_expr_with_throw_cleanup(self, name: str, sub: ast.Subroutine, args: list[str], raw_name: bool = False, c_abi: bool = False) -> LLVMValue:
-        pending_cleanup = list(self.temp_cleanup[-1]) if self.temp_cleanup else []
+        pending_cleanup = self.pending_temp_cleanup()
         ret_type = self.c_abi_type(sub.return_type) if c_abi else self.llvm_type(sub.return_type)
         result_ptr = self.alloca(ret_type)
         env = self.next_temp()
@@ -186,7 +190,7 @@ class ExprsMixin(NativeGenBase):
         if isinstance(expr, ast.NumberLiteral):
             self.use_runtime("sa_symbol_const")
             temp = self.next_temp()
-            self.emit(f"  {temp} = call ptr @sa_symbol_const(ptr {self.string_ptr(expr.value)})")
+            self.emit(f"  {temp} = call ptr @sa_symbol_const(ptr {self.string_ptr(expr.value.replace('_', ''))})")
             return LLVMValue("ptr", temp, ast.TypeSpec("SYMBOL"))
         if isinstance(expr, ast.StringLiteral):
             self.use_runtime("sa_symbol_const")
@@ -237,7 +241,9 @@ class ExprsMixin(NativeGenBase):
         if isinstance(expr, ast.SyncExpr):
             return self.sync_expr(expr)
         if is_symbol(self.type_of_expr(expr)) and not isinstance(expr, ast.VarRef | ast.CallExpr):
-            return self.symbol_expr(expr)
+            value = self.symbol_expr(expr)
+            self.register_temp_cleanup(value.value, ast.TypeSpec("SYMBOL"))
+            return value
         if isinstance(expr, ast.NumberLiteral):
             type_spec = classify_number_literal(expr.value)
             if type_spec.subtype == "LONG":
@@ -288,6 +294,8 @@ class ExprsMixin(NativeGenBase):
             return LLVMValue("ptr", ptr, ast.TypeSpec("PTR", inner=type_spec))
         if isinstance(expr, ast.Cast):
             return self.cast_value(self.expr(expr.expr), expr.type_spec)
+        if isinstance(expr, ast.NewContainer):
+            return self.new_container(expr)
         if isinstance(expr, ast.Index):
             result_type = self.type_of_expr(expr)
             ptr = self.index_ptr(expr)
@@ -324,14 +332,14 @@ class ExprsMixin(NativeGenBase):
             if sub.is_async:
                 return self.async_call_expr(sub, expr.args, external_name, c_abi=is_external)
             args = self.call_args(sub, expr.args, c_abi=is_external)
-            if getattr(self, "async_context", None) is None and (self.has_active_resources() or (self.temp_cleanup and self.temp_cleanup[-1])):
+            self.adopt_promise_arguments(sub.params, args)
+            if getattr(self, "async_context", None) is None and (self.has_active_resources() or any(self.temp_cleanup)):
                 value = self.wrap_call_expr_with_throw_cleanup(external_name, sub, args, raw_name=True, c_abi=is_external)
             else:
                 temp = self.next_temp()
                 ret_type = self.c_abi_type(sub.return_type) if is_external else self.llvm_type(sub.return_type)
                 self.emit(f"  {temp} = call {ret_type} @{external_name}({', '.join(args)})")
                 value = self.i32_status(temp) if is_external and is_bool(sub.return_type) else LLVMValue(ret_type, temp, sub.return_type)
-            self.adopt_promise_arguments(sub.params, args, value)
             # SUB 返回的托管值（STRING/SYMBOL/带串字段的 ENTITY）所有权在调用方：先当临时量登记，
             # 语句结束没人接管（赋值、RETURN、SYMBOL 建树）就释放。以前这里既不登记也不接管，
             # 每次 `x = CALL f()` 都漏一份。
@@ -358,9 +366,13 @@ class ExprsMixin(NativeGenBase):
                 params.append(f"ptr {self.lvalue_ptr(arg)}")
             else:
                 value = self.cast_value(self.expr(arg), param.type_spec)
+                if param.type_spec.name == "PROMISE" and isinstance(arg, ast.VarRef) and self.is_owned_var(arg.name):
+                    ptr, _ = self.varref_ptr(arg.name, arg.line_no)
+                    self.emit(f"  store i64 0, ptr {ptr}")
+                    self.register_temp_cleanup(value.value, param.type_spec)
                 params.append(f"{self.llvm_type(param.type_spec)} {value.value}")
-        guard = getattr(self, "async_context", None) is None and (self.has_active_resources() or bool(self.temp_cleanup and self.temp_cleanup[-1]))
-        pending_cleanup = list(self.temp_cleanup[-1]) if self.temp_cleanup else []
+        guard = getattr(self, "async_context", None) is None and (self.has_active_resources() or any(self.temp_cleanup))
+        pending_cleanup = self.pending_temp_cleanup()
         if guard:
             env = self.next_temp()
             frame = self.next_temp()
@@ -407,7 +419,7 @@ class ExprsMixin(NativeGenBase):
                 result = self.next_temp()
                 self.emit(f"  {result} = load {abi_type}, ptr {result_ptr}")
         value = LLVMValue(abi_type, result, result_type)
-        self.adopt_promise_arguments(signature.params or (), params, value)
+        self.adopt_promise_arguments(signature.params or (), params)
         self.register_temp_cleanup(value.value, result_type)
         return value
 
@@ -430,6 +442,11 @@ class ExprsMixin(NativeGenBase):
             temp = self.next_temp()
             self.emit(f"  {temp} = xor i1 {truth.value}, true")
             return LLVMValue("i1", temp, ast.TypeSpec("BOOL"))
+        if expr.op == "BNOT":
+            wide = self.cast_to_i64(value)
+            temp = self.next_temp()
+            self.emit(f"  {temp} = xor i64 {wide.value}, -1")
+            return LLVMValue("i64", temp, wide.type_spec)
         raise SonCompileError(f"native 后端暂不支持一元运算: {expr.op}", expr.line_no)
 
     def short_circuit_expr(self, expr: ast.Binary, op: str) -> LLVMValue:
@@ -457,8 +474,11 @@ class ExprsMixin(NativeGenBase):
             self.emit(f"  br i1 {lhs.value}, label %{end_label}, label %{rhs_label}")
 
         self.emit(f"{rhs_label}:")
+        # RHS 的临时值仅在该分支存在，合流点的统一清理不能引用它们。
+        self.begin_stmt()
         right = self.expr(expr.right)
         rhs = self.truthy(right)
+        self.end_stmt()
         self.emit(f"  br label %{rhs_done_label}")
         self.emit(f"{rhs_done_label}:")
         self.emit(f"  br label %{end_label}")
@@ -517,7 +537,7 @@ class ExprsMixin(NativeGenBase):
         lhs = self.cast_to_i64(left)
         rhs = self.cast_to_i64(right)
         temp = self.next_temp()
-        instr = {"+": "add", "-": "sub", "*": "mul", "/": "sdiv", "BAND": "and", "BOR": "or", "BXOR": "xor", "SHL": "shl", "SHR": "ashr"}.get(op)
+        instr = {"+": "add", "-": "sub", "*": "mul", "/": "sdiv", "%": "srem", "BAND": "and", "BOR": "or", "BXOR": "xor", "SHL": "shl", "SHR": "ashr"}.get(op)
         if instr is None:
             raise SonCompileError(f"native 后端暂不支持运算: {op}", expr.line_no)
         self.emit(f"  {temp} = {instr} i64 {lhs.value}, {rhs.value}")
@@ -525,7 +545,7 @@ class ExprsMixin(NativeGenBase):
 
     def compare_expr(self, op: str, left: LLVMValue, right: LLVMValue) -> LLVMValue:
         temp = self.next_temp()
-        if is_handle(left.type_spec or ast.TypeSpec("VOID")) or is_handle(right.type_spec or ast.TypeSpec("VOID")):
+        if any(is_handle(kind) or is_managed_container(kind) for kind in (left.type_spec, right.type_spec) if kind is not None):
             if op not in {"=", "==", "!=", "<>"}:
                 raise SonCompileError(f"native 后端 HANDLE 暂只支持等值比较: {op}")
             left_value = "0" if is_null(left.type_spec or ast.TypeSpec("VOID")) else left.value
@@ -549,11 +569,12 @@ class ExprsMixin(NativeGenBase):
             pred = "eq" if op in {"=", "=="} else "ne"
             self.emit(f"  {temp} = icmp {pred} ptr {left.value}, {right.value}")
             return LLVMValue("i1", temp, ast.TypeSpec("BOOL"))
-        if left.type_name in {"double", "float"} or right.type_name in {"double", "float"}:
-            lhs = self.cast_to_double(left)
-            rhs = self.cast_to_double(right)
-            pred = {"=": "oeq", "==": "oeq", "!=": "one", "<>": "one", "<": "olt", "<=": "ole", ">": "ogt", ">=": "oge"}[op]
-            self.emit(f"  {temp} = fcmp {pred} double {lhs.value}, {rhs.value}")
+        operand_types = {left.type_name, right.type_name}
+        if operand_types & {"double", "float"}:
+            promote = self.cast_to_double if "double" in operand_types else self.cast_to_float
+            lhs, rhs = promote(left), promote(right)
+            pred = {"=": "oeq", "==": "oeq", "!=": "une", "<>": "une", "<": "olt", "<=": "ole", ">": "ogt", ">=": "oge"}[op]
+            self.emit(f"  {temp} = fcmp {pred} {lhs.type_name} {lhs.value}, {rhs.value}")
             return LLVMValue("i1", temp, ast.TypeSpec("BOOL"))
         lhs = self.cast_to_i64(left)
         rhs = self.cast_to_i64(right)
@@ -570,8 +591,30 @@ class ExprsMixin(NativeGenBase):
                 if c_abi and is_bool(param.type_spec):
                     raise SonCompileError("native 后端暂不支持跨模块的 BOOL AS REF 参数", arg.line_no)
                 values.append(f"ptr {self.lvalue_ptr(arg)}")
+            elif param.type_spec.array_size is not None:
+                arg_ptr = self.lvalue_ptr(arg)
+                if c_abi and is_bool(param.type_spec):
+                    size = param.type_spec.array_size
+                    staging = self.alloca(f"[{size} x i32]")
+                    for index in range(size):
+                        src_el = self.next_temp()
+                        raw_el = self.next_temp()
+                        ext_el = self.next_temp()
+                        dst_el = self.next_temp()
+                        self.emit(f"  {src_el} = getelementptr inbounds [{size} x i1], ptr {arg_ptr}, i64 0, i64 {index}")
+                        self.emit(f"  {raw_el} = load i1, ptr {src_el}")
+                        self.emit(f"  {ext_el} = zext i1 {raw_el} to i32")
+                        self.emit(f"  {dst_el} = getelementptr inbounds [{size} x i32], ptr {staging}, i64 0, i64 {index}")
+                        self.emit(f"  store i32 {ext_el}, ptr {dst_el}")
+                    values.append(f"ptr {staging}")
+                else:
+                    values.append(f"ptr {arg_ptr}")
             else:
                 value = self.cast_value(self.expr(arg), param.type_spec)
+                if param.type_spec.name == "PROMISE" and isinstance(arg, ast.VarRef) and self.is_owned_var(arg.name):
+                    ptr, _ = self.varref_ptr(arg.name, arg.line_no)
+                    self.emit(f"  store i64 0, ptr {ptr}")
+                    self.register_temp_cleanup(value.value, param.type_spec)
                 if c_abi and is_bool(param.type_spec):
                     extended = self.next_temp()
                     self.emit(f"  {extended} = zext i1 {value.value} to i32")

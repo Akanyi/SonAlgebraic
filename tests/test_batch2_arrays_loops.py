@@ -22,8 +22,8 @@ def test_array_element_assignment_and_read() -> None:
         "10 DIM xs[3] AS NUM AS LONG AS VAR\n20 DIM v AS NUM AS LONG AS VAR",
         "110 xs[0] = 42\n120 v = xs[0]",
     ))
-    assert "sa_xs[0] = 42;" in c
-    assert "sa_v = sa_xs[0];" in c
+    assert "sa_xs[0LL] = 42LL;" in c
+    assert "sa_v = sa_xs[0LL];" in c
 
 
 def test_array_double_element() -> None:
@@ -36,7 +36,7 @@ def test_array_string_element_supported() -> None:
     c = compile_c(_wrap("10 DIM names[3] AS STRING AS VAR", "110 names[0] = \"x\""))
     assert "char* sa_names[3] = {0};" in c
     assert "sa_strdup(\"\")" in c
-    assert "sa_set_string(&sa_names[0]" in c
+    assert "sa_set_string(&sa_names[0LL]" in c
 
 
 def test_array_symbol_element_rejected() -> None:

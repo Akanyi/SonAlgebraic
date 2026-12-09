@@ -70,6 +70,11 @@ def test_fstring_unterminated_interpolation_still_reports_missing_brace() -> Non
         parse_expr('F"broken {x"', 10)
 
 
+@pytest.mark.parametrize("literal", ["0x", "1e+", "1.2.3"])
+def test_bad_numeric_literals_fail_during_parsing(literal: str) -> None:
+    assert f"无效数值字面量: {literal}" in _parse_error(_wrap(f"20 PRINT {literal}")).message
+
+
 # --- CAST 到 ENTITY / HANDLE ---------------------------------------------
 
 
@@ -175,7 +180,7 @@ def test_bnot_and_unary_minus_keep_high_precedence() -> None:
 
 def test_not_comparison_generates_negated_condition() -> None:
     c = compile_c(_wrap("20 DIM a AS NUM AS LONG AS VAR\n30 a = 1\n40 IF NOT a = 2 THEN\n50 PRINT \"ok\"\n60 END IF"))
-    assert "if ((!(sa_a == 2)))" in c
+    assert "if ((!(sa_a == 2LL)))" in c
 
 
 # --- 嵌套块缺终结符的错误恢复 --------------------------------------------

@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from conftest import compile_c, expect_error, requires_c_compiler
+from conftest import build_temp, compile_c, expect_error, requires_c_compiler, requires_native_compiler, requires_windows
 
 
 def _wrap(decls: str, body: str, uses: str = "5 USE SYS.GUI AS G") -> str:
@@ -22,8 +22,8 @@ def test_gui_window_button_map_to_runtime() -> None:
         "10 DIM win AS HANDLE AS WINDOW AS VAR\n20 DIM btn AS HANDLE AS WIDGET AS VAR\n30 DIM ev AS NUM AS LONG AS VAR",
         "110 win = G.WINDOW(\"t\", 300, 200)\n120 btn = G.BUTTON(win, 1, \"OK\", 0, 0, 60, 24)\n130 ev = G.WAIT_EVENT()",
     ))
-    assert 'sa_gui_window("t", 300, 200)' in c
-    assert 'sa_gui_button(sa_win, 1, "OK", 0, 0, 60, 24)' in c
+    assert 'sa_gui_window("t", 300LL, 200LL)' in c
+    assert 'sa_gui_button(sa_win, 1LL, "OK", 0LL, 0LL, 60LL, 24LL)' in c
     assert "sa_gui_wait_event()" in c
     assert "#define SA_ENABLE_GUI" in c
 
@@ -84,6 +84,25 @@ def test_gui_backend_args_empty_on_windows_host() -> None:
 
     if sys.platform == "win32":
         assert gui_backend_args({"gui"}) == []
+
+
+@requires_windows
+@pytest.mark.parametrize("backend", [
+    pytest.param("c", marks=requires_c_compiler),
+    pytest.param("native", marks=requires_native_compiler),
+])
+def test_on_click_rejects_null_widget_without_opening_window(backend: str) -> None:
+    from sonalgebraic.driver.compiler import build_exe
+
+    source = _wrap("", "110 PRINT G.ON_CLICK(NULL, NULL)\n120 PRINT G.LAST_ERROR()")
+    with build_temp("gui-null-widget-") as temp:
+        src = Path(temp) / "null_widget.sa"
+        exe = src.with_suffix(".exe")
+        src.write_text(source, encoding="utf-8")
+        build_exe(src, exe, keep_c=False, backend=backend)
+        proc = subprocess.run([str(exe)], text=True, capture_output=True, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.splitlines() == ["0", "invalid or closed WIDGET handle"]
 
 
 # --- 端到端（仅 Windows；用 FFI PostMessage 自己点自己的按钮，验证事件循环闭环） ---

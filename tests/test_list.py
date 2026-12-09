@@ -25,7 +25,7 @@ def test_list_new_push_get_map_to_runtime() -> None:
     ))
     assert "sa_list_new()" in c
     assert "sa_list_push(sa_xs, 1.5)" in c
-    assert "sa_list_get(sa_xs, 0)" in c
+    assert "sa_list_get(sa_xs, 0LL)" in c
     assert "sa_list_close(sa_xs)" in c
 
 
@@ -43,7 +43,7 @@ def test_strlist_heap_returns_are_freed() -> None:
         "10 DIM names AS HANDLE AS STR_LIST AS VAR\n20 DIM ok AS BOOL AS VAR\n30 DIM s AS STRING AS VAR",
         "110 names = L.NEW_STR()\n120 ok = L.PUSH_STR(names, \"a\")\n130 s = L.GET_STR(names, 0)\n140 s = L.JOIN_STR(names, \",\")\n150 ok = L.CLOSE_STR(names)",
     ))
-    assert "sa_strlist_get(sa_names, 0)" in c
+    assert "sa_strlist_get(sa_names, 0LL)" in c
     assert "sa_strlist_join(sa_names," in c
     assert "free(" in c
 

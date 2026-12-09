@@ -74,7 +74,7 @@
       ]
     },
     "block-end": {
-      "match": "(?<!\\S)\\.(ENDSUB|ENDIF|ENDENTITY|ENDENUM|ENDFOR|ENDWHILE|ENDTRY)\\b",
+      "match": "(?<!\\S)\\.(ENDSUB|ENDSCOPE|ENDIF|ENDENTITY|ENDENUM|ENDFOR|ENDWHILE|ENDTRY)\\b",
       "name": "keyword.control.end-block.sonalgebraic"
     },
     "declaration-keywords": {
@@ -82,15 +82,15 @@
       "name": "storage.type.declaration.sonalgebraic"
     },
     "control-keywords": {
-      "match": "\\b(ELSE\\s+IF|END\\s+IF|CALLRET|GOSUB|AWAIT|SYNC|IF|THEN|ELSE|FOR|TO|STEP|WHILE|GOTO|RETURN|CALL|TRY|CATCH|TRACEBACK|THROW|NEW|END|CLS|PRINT|INPUT)\\b",
+      "match": "\\b(ELSE\\s+IF|END\\s+(?:IF|SCOPE)|SCOPE|CALLRET|GOSUB|AWAIT|SYNC|IF|THEN|ELSE|FOR|TO|STEP|WHILE|GOTO|RETURN|CALL|TRY|CATCH|TRACEBACK|THROW|NEW|END|CLS|PRINT|INPUT)\\b",
       "name": "keyword.control.sonalgebraic"
     },
     "type-keywords": {
-      "match": "\\b(PROMISE|NUM|STRING|BOOL|ERROR|SYMBOL|HANDLE|CPTR|PTR|SUB|VOID|LONG|DOUBLE|FLOAT|LIST|STR_LIST|MAP|STR_MAP|BUFFER|FILE|NET_STREAM|TCP_LISTENER|UDP_SOCKET)\\b",
+      "match": "\\b(PROMISE|NUM|STRING|BOOL|ERROR|SYMBOL|HANDLE|CPTR|PTR|SUB|VOID|LONG|DOUBLE|FLOAT|LIST|STR_LIST|MAP|STR_MAP|BUFFER|FILE|NET_STREAM|TCP_LISTENER|UDP_SOCKET|WINDOW|WIDGET|DRAW_WINDOW|DRAW_TEXTURE)\\b",
       "name": "support.type.sonalgebraic"
     },
     "modifier-keywords": {
-      "match": "\\b(AS|VAR|REF|PUBLIC|PRIVATE|FROM|OF)\\b",
+      "match": "\\b(AS|VAR|REF|PUBLIC|PRIVATE|FROM|OF|MANAGED)\\b",
       "name": "storage.modifier.sonalgebraic"
     },
     "operator-keywords": {

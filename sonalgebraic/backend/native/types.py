@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from ...analysis.typesys import is_bool, is_cptr, is_error, is_handle, is_null, is_numeric, is_promise, is_ptr, is_string, is_sub_ptr, is_sub_type, is_symbol, type_of
+from dataclasses import replace
+
+from ...analysis.typesys import is_bool, is_cptr, is_error, is_handle, is_managed_container, is_null, is_numeric, is_promise, is_ptr, is_string, is_sub_ptr, is_sub_type, is_symbol, type_of
 from ...core import ast
 from ...core.errors import SonCompileError
 from .base import LLVMValue, NativeGenBase
@@ -10,7 +12,7 @@ class TypesMixin(NativeGenBase):
     """SA 类型系统到 LLVM 类型的映射，以及值的转换与真值判定。"""
 
     def array_element_type(self, type_spec: ast.TypeSpec) -> ast.TypeSpec:
-        return ast.TypeSpec(type_spec.name, type_spec.subtype, type_spec.inner)
+        return replace(type_spec, array_size=None)
 
     def is_string_array(self, type_spec: ast.TypeSpec) -> bool:
         return is_string(type_spec) and type_spec.array_size is not None
@@ -46,7 +48,7 @@ class TypesMixin(NativeGenBase):
             temp = self.next_temp()
             self.emit(f"  {temp} = inttoptr i64 {int_value.value} to ptr")
             return LLVMValue("ptr", temp, target)
-        if is_handle(target) or is_promise(target):
+        if is_handle(target) or is_managed_container(target) or is_promise(target):
             if value.type_name == "i64":
                 return LLVMValue("i64", value.value, target)
             if value.type_name == "ptr" and is_null(value.type_spec or ast.TypeSpec("VOID")):
@@ -136,10 +138,10 @@ class TypesMixin(NativeGenBase):
             self.emit(f"  {temp} = icmp ne i64 {value.value}, 0")
             return LLVMValue("i1", temp, ast.TypeSpec("BOOL"))
         if value.type_name == "double":
-            self.emit(f"  {temp} = fcmp one double {value.value}, 0.0")
+            self.emit(f"  {temp} = fcmp une double {value.value}, 0.0")
             return LLVMValue("i1", temp, ast.TypeSpec("BOOL"))
         if value.type_name == "float":
-            self.emit(f"  {temp} = fcmp one float {value.value}, 0.0")
+            self.emit(f"  {temp} = fcmp une float {value.value}, 0.0")
             return LLVMValue("i1", temp, ast.TypeSpec("BOOL"))
         if value.type_name == "ptr":
             self.emit(f"  {temp} = icmp ne ptr {value.value}, null")
@@ -170,7 +172,7 @@ class TypesMixin(NativeGenBase):
             return "void"
         if type_spec.name == "BOOL":
             return "i1"
-        if type_spec.name in {"HANDLE", "PROMISE"}:
+        if type_spec.name in {"HANDLE", "PROMISE"} or is_managed_container(type_spec):
             return "i64"
         if type_spec.name in {"STRING", "PTR", "CPTR", "SYMBOL", "SUB"}:
             return "ptr"
@@ -195,7 +197,7 @@ class TypesMixin(NativeGenBase):
 
     def c_abi_param_decl(self, param: ast.Param) -> str:
         name = self.c_ident(param.name)
-        if param.by_ref:
+        if param.by_ref or param.type_spec.array_size is not None:
             return f"ptr %{name}"
         return f"{self.c_abi_type(param.type_spec)} %{name}"
 
@@ -220,6 +222,6 @@ class TypesMixin(NativeGenBase):
 
     def param_decl(self, param: ast.Param) -> str:
         name = self.c_ident(param.name)
-        if param.by_ref:
+        if param.by_ref or param.type_spec.array_size is not None:
             return f"ptr %{name}"
         return f"{self.llvm_type(param.type_spec)} %{name}"

@@ -16,7 +16,13 @@ enum {
     SA_HANDLE_STR_MAP = 9,
     SA_HANDLE_GUI_WINDOW = 10,
     SA_HANDLE_GUI_WIDGET = 11,
-    SA_HANDLE_PROMISE = 12
+    SA_HANDLE_PROMISE = 12,
+    /* 托管容器另起 kind：旧 LIST/MAP 的槽位里只有 double 和 char*，没有「元素析构」这回事。
+       共用 kind 就意味着同一张表上两套所有权模型，漏释放时分不清该追谁。 */
+    SA_HANDLE_VEC = 13,
+    SA_HANDLE_DICT = 14,
+    SA_HANDLE_DRAW_WINDOW = 15,
+    SA_HANDLE_DRAW_TEXTURE = 16
 };
 
 SaHandle sa_handle_make(unsigned int kind, uint32_t generation, size_t index) {
@@ -33,6 +39,32 @@ int sa_handle_parse(SaHandle handle, unsigned int kind, size_t count, size_t* in
 }
 
 char* sa_strdup(const char* value);
+
+/* 托管句柄的三件套：作用域析构、通用指针 ABI 析构、显式 CLOSE 后清空槽位。
+ * 析构不是用户发起的操作，所以要还原 LAST_ERROR 和 errno——不能让自动清理踩掉正在诊断的现场。
+ * 各 kind 的关闭函数签名一致，用宏展开省掉六份只差名字的拷贝；函数名整个传进来，
+ * 这样 grep 和头文件一致性检查仍然能看见它们。 */
+#define SA_DEFINE_HANDLE_DROP(drop_fn, drop_value_fn, close_owned_fn, closer, last_error) \
+    void drop_fn(SaHandle handle) {                                       \
+        if (!handle) return;                                              \
+        char saved_error[sizeof(last_error)];                             \
+        int saved_errno = errno;                                          \
+        memcpy(saved_error, last_error, sizeof(saved_error));             \
+        closer(handle);                                                   \
+        memcpy(last_error, saved_error, sizeof(saved_error));             \
+        errno = saved_errno;                                              \
+    }                                                                     \
+    void drop_value_fn(void* value) {                                     \
+        SaHandle* slot = (SaHandle*)value;                                \
+        SaHandle owned = *slot;                                           \
+        *slot = 0;                                                        \
+        drop_fn(owned);                                                   \
+    }                                                                     \
+    int close_owned_fn(SaHandle* slot) {                                  \
+        SaHandle owned = *slot;                                           \
+        *slot = 0;                                                        \
+        return closer(owned);                                             \
+    }
 
 void* sa_try_push_env(void) {
     if (sa_try_top >= 64) {
@@ -151,6 +183,8 @@ int sa_binary_close(SaHandle handle) {
     return 1;
 }
 
+SA_DEFINE_HANDLE_DROP(sa_binary_drop, sa_binary_drop_value, sa_binary_close_owned, sa_binary_close, sa_binary_last_error)
+
 long long sa_binary_length(SaHandle handle) {
     sa_binary_clear_error();
     SaBufferSlot* slot = sa_binary_slot(handle);
@@ -161,11 +195,9 @@ long long sa_binary_length(SaHandle handle) {
 
 int sa_binary_range(SaBufferSlot* slot, long long offset, long long count, size_t* start, size_t* length) {
     if (!slot || offset < 0 || count < 0) return 0;
-    size_t off = (size_t)offset;
-    size_t len = (size_t)count;
-    if (off > slot->len || len > slot->len - off) return 0;
-    if (start) *start = off;
-    if (length) *length = len;
+    if ((unsigned long long)offset > slot->len || (unsigned long long)count > slot->len - (size_t)offset) return 0;
+    if (start) *start = (size_t)offset;
+    if (length) *length = (size_t)count;
     return 1;
 }
 
@@ -841,6 +873,580 @@ int sa_map_close(SaHandle handle) { return sa_map_close_impl(handle, SA_HANDLE_M
 int sa_strmap_close(SaHandle handle) { return sa_map_close_impl(handle, SA_HANDLE_STR_MAP); }
 #endif
 
+#ifdef SA_ENABLE_CONTAINER
+/* 托管容器只负责搬字节，元素的值语义由编译器填进 SaValueOps（定义在前导区）。
+   元素连续存放，所以 BORROW 返回的是槽位内部地址，扩容会让它失效——借用期间冻结容器
+   是静态检查的事，运行时这层只保证不越界、不重复释放。 */
+#define SA_VEC_SLOT_COUNT 128
+typedef struct {
+    unsigned char* data;
+    size_t length;
+    size_t capacity;
+    /* ops 非空即活槽位。再单独留一个 live 标志只会多出一处可能和 ops 不一致的状态。 */
+    const SaValueOps* ops;
+    uint32_t generation;
+} SaVecSlot;
+
+SaVecSlot sa_vec_slots[SA_VEC_SLOT_COUNT];
+char sa_container_last_error[512] = "";
+int sa_container_cleanup_registered = 0;
+
+void sa_container_clear_error(void) { sa_container_last_error[0] = '\0'; }
+void sa_container_set_error(const char* message) {
+    snprintf(sa_container_last_error, sizeof(sa_container_last_error), "%s", message ? message : "container error");
+}
+char* sa_container_last_error_copy(void) { return sa_strdup(sa_container_last_error); }
+
+unsigned char* sa_vec_at(SaVecSlot* slot, size_t index) {
+    return slot->data + index * slot->ops->size;
+}
+
+void sa_vec_drop_range(SaVecSlot* slot, size_t from, size_t count) {
+    if (!slot->ops->drop) return;
+    for (size_t i = 0; i < count; i++) slot->ops->drop(sa_vec_at(slot, from + i));
+}
+
+void sa_vec_slot_free(SaVecSlot* slot) {
+    if (!slot->ops) return;
+    sa_vec_drop_range(slot, 0, slot->length);
+    free(slot->data);
+    slot->data = NULL;
+    slot->length = 0;
+    slot->capacity = 0;
+    slot->ops = NULL;
+}
+
+void sa_vec_close_all(void) {
+    for (size_t i = 0; i < SA_VEC_SLOT_COUNT; i++) {
+        sa_vec_slot_free(&sa_vec_slots[i]);
+        sa_vec_slots[i].generation++;
+    }
+}
+
+SaVecSlot* sa_vec_slot(SaHandle handle) {
+    size_t index = 0;
+    uint32_t generation = 0;
+    if (!sa_handle_parse(handle, SA_HANDLE_VEC, SA_VEC_SLOT_COUNT, &index, &generation)) return NULL;
+    SaVecSlot* slot = &sa_vec_slots[index];
+    return slot->ops && slot->generation == generation ? slot : NULL;
+}
+
+SaVecSlot* sa_vec_checked(SaHandle handle) {
+    SaVecSlot* slot = sa_vec_slot(handle);
+    if (!slot) sa_container_set_error("invalid or closed container handle");
+    return slot;
+}
+
+SaHandle sa_vec_new(const SaValueOps* ops) {
+    sa_container_clear_error();
+    if (!ops || ops->size == 0) { sa_container_set_error("container element ops missing"); return 0; }
+    for (size_t i = 0; i < SA_VEC_SLOT_COUNT; i++) {
+        SaVecSlot* slot = &sa_vec_slots[i];
+        if (slot->ops) continue;
+        if (++slot->generation == 0) slot->generation = 1;
+        /* 空容器不预分配：元素大小是运行期才知道的，推迟到第一次插入省掉一次猜测性 malloc。 */
+        slot->data = NULL;
+        slot->length = 0;
+        slot->capacity = 0;
+        slot->ops = ops;
+        if (!sa_container_cleanup_registered) {
+            atexit(sa_vec_close_all);
+            sa_container_cleanup_registered = 1;
+        }
+        return sa_handle_make(SA_HANDLE_VEC, slot->generation, i);
+    }
+    sa_container_set_error("too many live containers");
+    return 0;
+}
+
+/* 容量先备好再提交所有权转移：移动插入要是卡在这一步，源还没被清空，调用方不会丢值。 */
+void sa_vec_reserve(SaVecSlot* slot, size_t needed) {
+    if (needed <= slot->capacity) return;
+    size_t capacity = slot->capacity ? slot->capacity * 2 : 8;
+    while (capacity < needed) capacity *= 2;
+    /* 字节数乘法要先查溢出：越界乘法是 UB，realloc 看到的会是个被截断的小尺寸。 */
+    if (capacity > (size_t)-1 / slot->ops->size) { fputs("SonAlgebraic runtime: container too large\n", stderr); exit(1); }
+    unsigned char* grown = (unsigned char*)realloc(slot->data, capacity * slot->ops->size);
+    if (!grown) { fputs("SonAlgebraic runtime: out of memory\n", stderr); exit(1); }
+    slot->data = grown;
+    slot->capacity = capacity;
+}
+
+int sa_vec_index_ok(SaVecSlot* slot, long long index, int allow_end) {
+    long long limit = (long long)slot->length + (allow_end ? 1 : 0);
+    if (index >= 0 && index < limit) return 1;
+    sa_container_set_error("container index out of range");
+    return 0;
+}
+
+/* 复制进出容器前确认元素真的可复制。静态检查是主防线，这里兜住 FFI 和生成器的漏网之鱼。 */
+int sa_value_copy_allowed(const SaValueOps* ops) {
+    if (ops->copyable) return 1;
+    sa_container_set_error("container element is move-only; use the MOVE form");
+    return 0;
+}
+
+void sa_value_copy(const SaValueOps* ops, void* target, const void* source) {
+    if (ops->copy) ops->copy(target, source);
+    else memcpy(target, source, ops->size);
+}
+
+long long sa_vec_length(SaHandle handle) {
+    sa_container_clear_error();
+    SaVecSlot* slot = sa_vec_checked(handle);
+    return slot ? (long long)slot->length : -1;
+}
+
+/* value 指向容器自己的元素时 memmove 会让它失效（例如把某个元素再插回同一个容器）。
+   借用存续期间容器被冻结，这条路径到不了生成代码里，所以运行时不另做别名检测。 */
+int sa_vec_insert(SaHandle handle, long long index, const void* value) {
+    sa_container_clear_error();
+    SaVecSlot* slot = sa_vec_checked(handle);
+    if (!slot || !sa_value_copy_allowed(slot->ops) || !sa_vec_index_ok(slot, index, 1)) return 0;
+    sa_vec_reserve(slot, slot->length + 1);
+    unsigned char* at = sa_vec_at(slot, (size_t)index);
+    memmove(at + slot->ops->size, at, (slot->length - (size_t)index) * slot->ops->size);
+    sa_value_copy(slot->ops, at, value);
+    slot->length++;
+    return 1;
+}
+
+int sa_vec_insert_move(SaHandle handle, long long index, void* value) {
+    sa_container_clear_error();
+    SaVecSlot* slot = sa_vec_checked(handle);
+    if (!slot || !sa_vec_index_ok(slot, index, 1)) return 0;
+    sa_vec_reserve(slot, slot->length + 1);
+    unsigned char* at = sa_vec_at(slot, (size_t)index);
+    memmove(at + slot->ops->size, at, (slot->length - (size_t)index) * slot->ops->size);
+    memcpy(at, value, slot->ops->size);
+    /* 搬完才清源。全 0 是所有元素类型的安全空值（指针 NULL、句柄 0），
+       调用方万一漏了重置，析构也不会第二次释放同一份资源。 */
+    memset(value, 0, slot->ops->size);
+    slot->length++;
+    return 1;
+}
+
+int sa_vec_push(SaHandle handle, const void* value) {
+    SaVecSlot* slot = sa_vec_slot(handle);
+    return sa_vec_insert(handle, slot ? (long long)slot->length : 0, value);
+}
+
+int sa_vec_push_move(SaHandle handle, void* value) {
+    SaVecSlot* slot = sa_vec_slot(handle);
+    return sa_vec_insert_move(handle, slot ? (long long)slot->length : 0, value);
+}
+
+int sa_vec_get(SaHandle handle, long long index, void* out) {
+    sa_container_clear_error();
+    SaVecSlot* slot = sa_vec_checked(handle);
+    if (!slot || !sa_value_copy_allowed(slot->ops) || !sa_vec_index_ok(slot, index, 0)) return 0;
+    /* out 只写不读：调用方给的是一个还没持有资源的槽位，容器不负责释放它的旧值。 */
+    sa_value_copy(slot->ops, out, sa_vec_at(slot, (size_t)index));
+    return 1;
+}
+
+void* sa_vec_borrow(SaHandle handle, long long index) {
+    sa_container_clear_error();
+    SaVecSlot* slot = sa_vec_checked(handle);
+    if (!slot || !sa_vec_index_ok(slot, index, 0)) return NULL;
+    return sa_vec_at(slot, (size_t)index);
+}
+
+int sa_vec_take(SaHandle handle, long long index, void* out) {
+    sa_container_clear_error();
+    SaVecSlot* slot = sa_vec_checked(handle);
+    if (!slot || !sa_vec_index_ok(slot, index, 0)) return 0;
+    unsigned char* at = sa_vec_at(slot, (size_t)index);
+    memcpy(out, at, slot->ops->size);
+    memmove(at, at + slot->ops->size, (slot->length - (size_t)index - 1) * slot->ops->size);
+    slot->length--;
+    /* 腾出来的尾槽清零：这份值的所有权已经交出去了，残留字节会让下一次 drop 重复释放。 */
+    memset(sa_vec_at(slot, slot->length), 0, slot->ops->size);
+    return 1;
+}
+
+int sa_vec_set(SaHandle handle, long long index, const void* value) {
+    sa_container_clear_error();
+    SaVecSlot* slot = sa_vec_checked(handle);
+    if (!slot || !sa_value_copy_allowed(slot->ops) || !sa_vec_index_ok(slot, index, 0)) return 0;
+    unsigned char* at = sa_vec_at(slot, (size_t)index);
+    if ((const void*)at == value) return 1;
+    /* 先把新值备在暂存区再释放旧值：源可能是同一个容器里的另一个元素，
+       反过来做会在复制之前就把它释放掉。 */
+    unsigned char* staging = (unsigned char*)malloc(slot->ops->size);
+    if (!staging) { fputs("SonAlgebraic runtime: out of memory\n", stderr); exit(1); }
+    sa_value_copy(slot->ops, staging, value);
+    sa_vec_drop_range(slot, (size_t)index, 1);
+    memcpy(at, staging, slot->ops->size);
+    free(staging);
+    return 1;
+}
+
+int sa_vec_set_move(SaHandle handle, long long index, void* value) {
+    sa_container_clear_error();
+    SaVecSlot* slot = sa_vec_checked(handle);
+    if (!slot || !sa_vec_index_ok(slot, index, 0)) return 0;
+    unsigned char* at = sa_vec_at(slot, (size_t)index);
+    if ((void*)at == value) return 1;
+    sa_vec_drop_range(slot, (size_t)index, 1);
+    memcpy(at, value, slot->ops->size);
+    memset(value, 0, slot->ops->size);
+    return 1;
+}
+
+int sa_vec_remove(SaHandle handle, long long index) {
+    sa_container_clear_error();
+    SaVecSlot* slot = sa_vec_checked(handle);
+    if (!slot || !sa_vec_index_ok(slot, index, 0)) return 0;
+    sa_vec_drop_range(slot, (size_t)index, 1);
+    unsigned char* at = sa_vec_at(slot, (size_t)index);
+    memmove(at, at + slot->ops->size, (slot->length - (size_t)index - 1) * slot->ops->size);
+    slot->length--;
+    memset(sa_vec_at(slot, slot->length), 0, slot->ops->size);
+    return 1;
+}
+
+int sa_vec_clear(SaHandle handle) {
+    sa_container_clear_error();
+    SaVecSlot* slot = sa_vec_checked(handle);
+    if (!slot) return 0;
+    sa_vec_drop_range(slot, 0, slot->length);
+    if (slot->length) memset(slot->data, 0, slot->length * slot->ops->size);
+    slot->length = 0;
+    return 1;
+}
+
+int sa_vec_close(SaHandle handle) {
+    sa_container_clear_error();
+    SaVecSlot* slot = sa_vec_checked(handle);
+    if (!slot) return 0;
+    sa_vec_slot_free(slot);
+    slot->generation++;
+    return 1;
+}
+
+SA_DEFINE_HANDLE_DROP(sa_vec_drop, sa_vec_drop_value, sa_vec_close_owned, sa_vec_close, sa_container_last_error)
+
+/* STRING key 的托管关联容器：链地址哈希，负载超过桶数就翻倍。结构照旧 MAP，
+   区别是值走 SaValueOps，key 的副本始终由容器自己持有。 */
+#define SA_DICT_SLOT_COUNT 128
+typedef struct SaDictEntry {
+    char* key;
+    struct SaDictEntry* next;
+    /* 末尾的 uint64_t 让紧随其后的值区满足 SaHandle 等元素的对齐要求，包括 32 位目标。 */
+    uint64_t hash;
+    unsigned char value[];
+} SaDictEntry;
+
+typedef struct {
+    SaDictEntry** buckets;
+    size_t bucket_count;
+    size_t length;
+    const SaValueOps* ops;
+    uint32_t generation;
+} SaDictSlot;
+
+SaDictSlot sa_dict_slots[SA_DICT_SLOT_COUNT];
+int sa_dict_cleanup_registered = 0;
+
+size_t sa_dict_hash(const char* key) {
+    /* FNV-1a。旧 MAP 里有一份一模一样的，但它在 SA_ENABLE_MAP 区内，
+       引用它就等于把整个旧 map 实现拖进来。 */
+    unsigned int hash = 2166136261u;
+    const unsigned char* p = (const unsigned char*)(key ? key : "");
+    while (*p) {
+        hash ^= (unsigned int)(*p++);
+        hash *= 16777619u;
+    }
+    return (size_t)hash;
+}
+
+void sa_dict_entry_free(SaDictSlot* slot, SaDictEntry* entry) {
+    if (slot->ops->drop) slot->ops->drop(entry->value);
+    free(entry->key);
+    free(entry);
+}
+
+void sa_dict_slot_free(SaDictSlot* slot) {
+    if (!slot->ops) return;
+    for (size_t i = 0; i < slot->bucket_count; i++) {
+        SaDictEntry* entry = slot->buckets[i];
+        while (entry) {
+            SaDictEntry* next = entry->next;
+            sa_dict_entry_free(slot, entry);
+            entry = next;
+        }
+    }
+    free(slot->buckets);
+    slot->buckets = NULL;
+    slot->bucket_count = 0;
+    slot->length = 0;
+    slot->ops = NULL;
+}
+
+void sa_dict_close_all(void) {
+    for (size_t i = 0; i < SA_DICT_SLOT_COUNT; i++) {
+        sa_dict_slot_free(&sa_dict_slots[i]);
+        sa_dict_slots[i].generation++;
+    }
+}
+
+SaDictSlot* sa_dict_slot(SaHandle handle) {
+    size_t index = 0;
+    uint32_t generation = 0;
+    if (!sa_handle_parse(handle, SA_HANDLE_DICT, SA_DICT_SLOT_COUNT, &index, &generation)) return NULL;
+    SaDictSlot* slot = &sa_dict_slots[index];
+    return slot->ops && slot->generation == generation ? slot : NULL;
+}
+
+SaDictSlot* sa_dict_checked(SaHandle handle) {
+    SaDictSlot* slot = sa_dict_slot(handle);
+    if (!slot) sa_container_set_error("invalid or closed dict handle");
+    return slot;
+}
+
+SaHandle sa_dict_new(const SaValueOps* ops) {
+    sa_container_clear_error();
+    if (!ops || ops->size == 0) { sa_container_set_error("container element ops missing"); return 0; }
+    for (size_t i = 0; i < SA_DICT_SLOT_COUNT; i++) {
+        SaDictSlot* slot = &sa_dict_slots[i];
+        if (slot->ops) continue;
+        if (++slot->generation == 0) slot->generation = 1;
+        slot->bucket_count = 16;
+        slot->length = 0;
+        slot->buckets = (SaDictEntry**)calloc(slot->bucket_count, sizeof(SaDictEntry*));
+        if (!slot->buckets) { fputs("SonAlgebraic runtime: out of memory\n", stderr); exit(1); }
+        slot->ops = ops;
+        if (!sa_dict_cleanup_registered) {
+            atexit(sa_dict_close_all);
+            sa_dict_cleanup_registered = 1;
+        }
+        return sa_handle_make(SA_HANDLE_DICT, slot->generation, i);
+    }
+    sa_container_set_error("too many live dicts");
+    return 0;
+}
+
+SaDictEntry* sa_dict_find(SaDictSlot* slot, const char* key) {
+    const char* safe = key ? key : "";
+    size_t hash = sa_dict_hash(safe);
+    SaDictEntry* entry = slot->buckets[hash % slot->bucket_count];
+    while (entry) {
+        if (entry->hash == hash && strcmp(entry->key, safe) == 0) return entry;
+        entry = entry->next;
+    }
+    return NULL;
+}
+
+void sa_dict_rehash(SaDictSlot* slot) {
+    if (slot->length <= slot->bucket_count) return;
+    size_t count = slot->bucket_count * 2;
+    SaDictEntry** grown = (SaDictEntry**)calloc(count, sizeof(SaDictEntry*));
+    if (!grown) { fputs("SonAlgebraic runtime: out of memory\n", stderr); exit(1); }
+    for (size_t i = 0; i < slot->bucket_count; i++) {
+        SaDictEntry* entry = slot->buckets[i];
+        while (entry) {
+            SaDictEntry* next = entry->next;
+            size_t target = entry->hash % count;
+            entry->next = grown[target];
+            grown[target] = entry;
+            entry = next;
+        }
+    }
+    free(slot->buckets);
+    slot->buckets = grown;
+    slot->bucket_count = count;
+}
+
+/* 挂一个值位全零的新条目，由调用方决定是复制还是移动进去。链接和 rehash 都在这里做完：
+   rehash 只重排桶数组、不搬动条目本身，所以返回的指针在调用方写值之前不会失效。 */
+SaDictEntry* sa_dict_insert_slot(SaDictSlot* slot, const char* key) {
+    const char* safe = key ? key : "";
+    SaDictEntry* entry = (SaDictEntry*)malloc(sizeof(SaDictEntry) + slot->ops->size);
+    if (!entry) { fputs("SonAlgebraic runtime: out of memory\n", stderr); exit(1); }
+    entry->key = sa_strdup(safe);
+    entry->hash = sa_dict_hash(safe);
+    memset(entry->value, 0, slot->ops->size);
+    size_t target = entry->hash % slot->bucket_count;
+    entry->next = slot->buckets[target];
+    slot->buckets[target] = entry;
+    slot->length++;
+    sa_dict_rehash(slot);
+    return entry;
+}
+
+/* 按 key 摘链但不释放：调用方决定这份值是释放掉还是交出去。 */
+SaDictEntry* sa_dict_unlink(SaDictSlot* slot, const char* key) {
+    const char* safe = key ? key : "";
+    size_t hash = sa_dict_hash(safe);
+    SaDictEntry** link = &slot->buckets[hash % slot->bucket_count];
+    while (*link) {
+        SaDictEntry* entry = *link;
+        if (entry->hash == hash && strcmp(entry->key, safe) == 0) {
+            *link = entry->next;
+            slot->length--;
+            return entry;
+        }
+        link = &entry->next;
+    }
+    return NULL;
+}
+
+long long sa_dict_length(SaHandle handle) {
+    sa_container_clear_error();
+    SaDictSlot* slot = sa_dict_checked(handle);
+    return slot ? (long long)slot->length : -1;
+}
+
+int sa_dict_has(SaHandle handle, const char* key) {
+    sa_container_clear_error();
+    SaDictSlot* slot = sa_dict_checked(handle);
+    return slot && sa_dict_find(slot, key) != NULL;
+}
+
+int sa_dict_set(SaHandle handle, const char* key, const void* value) {
+    sa_container_clear_error();
+    SaDictSlot* slot = sa_dict_checked(handle);
+    if (!slot || !sa_value_copy_allowed(slot->ops)) return 0;
+    SaDictEntry* entry = sa_dict_find(slot, key);
+    if (!entry) {
+        sa_value_copy(slot->ops, sa_dict_insert_slot(slot, key)->value, value);
+        return 1;
+    }
+    if ((const void*)entry->value == value) return 1;
+    /* 和 vec 一样先把新值备在暂存区：源可能是同一容器里的另一个值，
+       反过来做会在复制之前就把它释放掉。 */
+    unsigned char* staging = (unsigned char*)malloc(slot->ops->size);
+    if (!staging) { fputs("SonAlgebraic runtime: out of memory\n", stderr); exit(1); }
+    sa_value_copy(slot->ops, staging, value);
+    if (slot->ops->drop) slot->ops->drop(entry->value);
+    memcpy(entry->value, staging, slot->ops->size);
+    free(staging);
+    return 1;
+}
+
+int sa_dict_set_move(SaHandle handle, const char* key, void* value) {
+    sa_container_clear_error();
+    SaDictSlot* slot = sa_dict_checked(handle);
+    if (!slot) return 0;
+    SaDictEntry* entry = sa_dict_find(slot, key);
+    if (!entry) {
+        entry = sa_dict_insert_slot(slot, key);
+    } else if ((void*)entry->value == value) {
+        return 1;
+    } else if (slot->ops->drop) {
+        slot->ops->drop(entry->value);
+    }
+    memcpy(entry->value, value, slot->ops->size);
+    /* 搬完才清源，理由同 sa_vec_insert_move。 */
+    memset(value, 0, slot->ops->size);
+    return 1;
+}
+
+int sa_dict_get(SaHandle handle, const char* key, void* out) {
+    sa_container_clear_error();
+    SaDictSlot* slot = sa_dict_checked(handle);
+    if (!slot || !sa_value_copy_allowed(slot->ops)) return 0;
+    SaDictEntry* entry = sa_dict_find(slot, key);
+    if (!entry) { sa_container_set_error("dict key not found"); return 0; }
+    sa_value_copy(slot->ops, out, entry->value);
+    return 1;
+}
+
+void* sa_dict_borrow(SaHandle handle, const char* key) {
+    sa_container_clear_error();
+    SaDictSlot* slot = sa_dict_checked(handle);
+    if (!slot) return NULL;
+    SaDictEntry* entry = sa_dict_find(slot, key);
+    if (!entry) { sa_container_set_error("dict key not found"); return NULL; }
+    return entry->value;
+}
+
+int sa_dict_take(SaHandle handle, const char* key, void* out) {
+    sa_container_clear_error();
+    SaDictSlot* slot = sa_dict_checked(handle);
+    if (!slot) return 0;
+    SaDictEntry* entry = sa_dict_unlink(slot, key);
+    if (!entry) { sa_container_set_error("dict key not found"); return 0; }
+    memcpy(out, entry->value, slot->ops->size);
+    /* 值的所有权转给了调用方，所以这里只回收条目本身，不走 drop。 */
+    free(entry->key);
+    free(entry);
+    return 1;
+}
+
+int sa_dict_remove(SaHandle handle, const char* key) {
+    sa_container_clear_error();
+    SaDictSlot* slot = sa_dict_checked(handle);
+    if (!slot) return 0;
+    SaDictEntry* entry = sa_dict_unlink(slot, key);
+    if (!entry) { sa_container_set_error("dict key not found"); return 0; }
+    sa_dict_entry_free(slot, entry);
+    return 1;
+}
+
+/* key 的副本交给调用方给的 STRING ops：STRING 胶水由后端按实际类型生成，
+   不预置在这块里，免得容器一启用就连带拖上别的运行时。 */
+SaHandle sa_dict_keys(SaHandle handle, const SaValueOps* string_ops) {
+    sa_container_clear_error();
+    SaDictSlot* slot = sa_dict_checked(handle);
+    if (!slot) return 0;
+    SaHandle keys = sa_vec_new(string_ops);
+    if (!keys) return 0;
+    for (size_t i = 0; i < slot->bucket_count; i++) {
+        for (SaDictEntry* entry = slot->buckets[i]; entry; entry = entry->next) {
+            if (!sa_vec_push(keys, &entry->key)) {
+                sa_vec_close(keys);
+                sa_container_set_error("dict keys need a copyable STRING ops table");
+                return 0;
+            }
+        }
+    }
+    return keys;
+}
+
+int sa_dict_clear(SaHandle handle) {
+    sa_container_clear_error();
+    SaDictSlot* slot = sa_dict_checked(handle);
+    if (!slot) return 0;
+    for (size_t i = 0; i < slot->bucket_count; i++) {
+        SaDictEntry* entry = slot->buckets[i];
+        while (entry) {
+            SaDictEntry* next = entry->next;
+            sa_dict_entry_free(slot, entry);
+            entry = next;
+        }
+        slot->buckets[i] = NULL;
+    }
+    slot->length = 0;
+    return 1;
+}
+
+int sa_dict_close(SaHandle handle) {
+    sa_container_clear_error();
+    SaDictSlot* slot = sa_dict_checked(handle);
+    if (!slot) return 0;
+    sa_dict_slot_free(slot);
+    slot->generation++;
+    return 1;
+}
+
+SA_DEFINE_HANDLE_DROP(sa_dict_drop, sa_dict_drop_value, sa_dict_close_owned, sa_dict_close, sa_container_last_error)
+
+/* 零依赖的元素操作：标量按字节复制、不需要析构。STRING、SYMBOL、ENTITY 和托管句柄元素的
+   胶水由后端按实际类型生成——预置在这里会让任何用到容器的程序都拖上整段 SYMBOL 或
+   callable 运行时，因为 feature 区是整块取舍的。 */
+const SaValueOps sa_ops_long = { sizeof(long long), 1, NULL, NULL };
+const SaValueOps sa_ops_double = { sizeof(double), 1, NULL, NULL };
+const SaValueOps sa_ops_float = { sizeof(float), 1, NULL, NULL };
+const SaValueOps sa_ops_bool = { sizeof(int), 1, NULL, NULL };
+const SaValueOps sa_ops_handle = { sizeof(SaHandle), 1, NULL, NULL };
+const SaValueOps sa_ops_pointer = { sizeof(void*), 1, NULL, NULL };
+/* 容器套容器：元素就是子容器句柄，只能移动，析构转交给子容器自己的 drop。 */
+const SaValueOps sa_ops_vec = { sizeof(SaHandle), 0, NULL, sa_vec_drop_value };
+const SaValueOps sa_ops_dict = { sizeof(SaHandle), 0, NULL, sa_dict_drop_value };
+#endif
+
 #ifdef _WIN32
 wchar_t* sa_win_widen(const char* value) {
     const char* safe = value ? value : "";
@@ -921,6 +1527,19 @@ char* sa_str_lower(const char* value) {
     for (char* p = out; *p; ++p) {
         if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
     }
+    return out;
+}
+
+char* sa_str_trim(const char* value) {
+    const char* whitespace = " \t\n\r\v\f";
+    const char* start = value ? value : "";
+    start += strspn(start, whitespace);
+    size_t length = strlen(start);
+    while (length > 0 && strchr(whitespace, start[length - 1])) --length;
+    char* out = (char*)malloc(length + 1);
+    if (!out) { fputs("SonAlgebraic runtime: out of memory\n", stderr); exit(1); }
+    memcpy(out, start, length);
+    out[length] = '\0';
     return out;
 }
 
@@ -2254,6 +2873,8 @@ int sa_net_tcp_listener_close(SaHandle handle) {
     return 1;
 }
 
+SA_DEFINE_HANDLE_DROP(sa_net_tcp_listener_drop, sa_net_tcp_listener_drop_value, sa_net_tcp_listener_close_owned, sa_net_tcp_listener_close, sa_net_last_error)
+
 long long sa_net_send_bytes(SaSocket socket_value, const unsigned char* data, size_t length) {
     size_t sent = 0;
     while (sent < length) {
@@ -2360,6 +2981,8 @@ int sa_net_stream_close(SaHandle handle) {
     return 1;
 }
 
+SA_DEFINE_HANDLE_DROP(sa_net_stream_drop, sa_net_stream_drop_value, sa_net_stream_close_owned, sa_net_stream_close, sa_net_last_error)
+
 long long sa_net_socket_local_port(SaSocket socket_value) {
     struct sockaddr_storage address;
     SaSockLen address_len = (SaSockLen)sizeof(address);
@@ -2374,6 +2997,13 @@ long long sa_net_tcp_listener_local_port(SaHandle handle) {
     sa_net_clear_error();
     SaNetSocketSlot* slot = sa_tcp_listener_slot(handle);
     if (!slot) { sa_net_set_error("invalid or closed TCP_LISTENER handle"); return -1; }
+    return sa_net_socket_local_port(slot->socket);
+}
+
+long long sa_net_stream_local_port(SaHandle handle) {
+    sa_net_clear_error();
+    SaNetSocketSlot* slot = sa_net_stream_slot(handle);
+    if (!slot) { sa_net_set_error("invalid or closed NET_STREAM handle"); return -1; }
     return sa_net_socket_local_port(slot->socket);
 }
 
@@ -2398,8 +3028,8 @@ int sa_net_udp_prepare(SaUdpSocketSlot* slot, int family) {
     SaSocket socket_value = (SaSocket)socket(family, SOCK_DGRAM, IPPROTO_UDP);
     if (socket_value == SA_NET_INVALID_SOCKET) { sa_net_set_socket_error("UDP socket"); return 0; }
     if (!sa_net_set_timeouts(socket_value, 30000)) {
-        sa_net_close_socket(socket_value);
         sa_net_set_socket_error("set UDP timeout");
+        sa_net_close_socket(socket_value);
         return 0;
     }
     slot->socket = socket_value;
@@ -2427,13 +3057,23 @@ int sa_net_udp_bind(SaHandle handle, const char* bind_host, long long port) {
     int bound = 0;
     for (struct addrinfo* item = result; item; item = item->ai_next) {
         if (!sa_net_udp_prepare(slot, item->ai_family)) continue;
-        if (bind(slot->socket, item->ai_addr, (SaSockLen)item->ai_addrlen) == 0) { bound = 1; break; }
+        /* 空地址监听也要收 IPv4（含广播）。如果不能启用双栈，就试下一个地址。 */
+        int v6_only = 0;
+        if (!node && item->ai_family == AF_INET6
+                && setsockopt(slot->socket, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&v6_only, sizeof(v6_only)) != 0) {
+            sa_net_set_socket_error("set UDP dual stack");
+        } else if (bind(slot->socket, item->ai_addr, (SaSockLen)item->ai_addrlen) == 0) {
+            sa_net_clear_error();
+            bound = 1;
+            break;
+        } else {
+            sa_net_set_socket_error("UDP bind");
+        }
         sa_net_close_socket(slot->socket);
         slot->socket = SA_NET_INVALID_SOCKET;
         slot->family = AF_UNSPEC;
     }
     freeaddrinfo(result);
-    if (!bound) sa_net_set_socket_error("UDP bind");
     return bound;
 }
 
@@ -2569,6 +3209,8 @@ int sa_net_udp_close(SaHandle handle) {
     slot->generation++;
     return 1;
 }
+
+SA_DEFINE_HANDLE_DROP(sa_net_udp_drop, sa_net_udp_drop_value, sa_net_udp_close_owned, sa_net_udp_close, sa_net_last_error)
 
 long long sa_net_udp_local_port(SaHandle handle) {
     sa_net_clear_error();
@@ -3210,6 +3852,27 @@ SaHandle sa_file_open(const char* path, const char* mode) {
     return 0;
 }
 
+int sa_file_before_read(SaFileSlot* slot) {
+    if (slot->pending_write) {
+        if (fflush(slot->stream) != 0) { sa_file_set_errno("flush"); return 0; }
+        slot->pending_write = 0;
+    }
+    return 1;
+}
+
+int sa_file_before_write(SaFileSlot* slot) {
+    if (slot->pending_read) {
+        /* 读转写需要定位；原地 seek 不改变文件位置。 */
+#ifdef _WIN32
+        if (_fseeki64(slot->stream, 0, SEEK_CUR) != 0) { sa_file_set_errno("write"); return 0; }
+#else
+        if (fseeko(slot->stream, 0, SEEK_CUR) != 0) { sa_file_set_errno("write"); return 0; }
+#endif
+        slot->pending_read = 0;
+    }
+    return 1;
+}
+
 char* sa_file_read(SaHandle handle, long long count) {
     sa_file_clear_error();
     SaFileSlot* slot = sa_file_slot(handle);
@@ -3218,13 +3881,11 @@ char* sa_file_read(SaHandle handle, long long count) {
         sa_file_set_error("invalid read size");
         return sa_strdup("");
     }
-    if (slot->pending_write) {
-        if (fflush(slot->stream) != 0) { sa_file_set_errno("flush"); return sa_strdup(""); }
-        slot->pending_write = 0;
-    }
+    if (!sa_file_before_read(slot)) return sa_strdup("");
     char* data = (char*)malloc((size_t)count + 1);
     if (!data) { fputs("SonAlgebraic runtime: out of memory\n", stderr); exit(1); }
     size_t got = fread(data, 1, (size_t)count, slot->stream);
+    slot->pending_read = 1;  /* 即使结果不能转成 STRING，读写切换仍然需要定位。 */
     if (ferror(slot->stream)) {
         free(data);
         clearerr(slot->stream);
@@ -3237,7 +3898,6 @@ char* sa_file_read(SaHandle handle, long long count) {
         return sa_strdup("");
     }
     data[got] = '\0';
-    slot->pending_read = 1;
     return data;
 }
 
@@ -3245,16 +3905,7 @@ long long sa_file_write(SaHandle handle, const char* text) {
     sa_file_clear_error();
     SaFileSlot* slot = sa_file_slot(handle);
     if (!slot) { sa_file_set_error("invalid or closed FILE handle"); return -1; }
-    if (slot->pending_read) {
-        /* 读转写只能靠定位来分隔（fflush 在标准里只管写转读这个方向）。
-           原地 seek 0 就够：既满足标准，又不动文件位置。 */
-#ifdef _WIN32
-        if (_fseeki64(slot->stream, 0, SEEK_CUR) != 0) { sa_file_set_errno("write"); return -1; }
-#else
-        if (fseeko(slot->stream, 0, SEEK_CUR) != 0) { sa_file_set_errno("write"); return -1; }
-#endif
-        slot->pending_read = 0;
-    }
+    if (!sa_file_before_write(slot)) return -1;
     const char* safe = text ? text : "";
     size_t len = strlen(safe);
     size_t written = fwrite(safe, 1, len, slot->stream);
@@ -3262,6 +3913,55 @@ long long sa_file_write(SaHandle handle, const char* text) {
     slot->pending_write = 1;
     return (long long)written;
 }
+
+#ifdef SA_ENABLE_BINARY
+unsigned char* sa_file_buffer_range(SaHandle handle, long long offset, long long count) {
+    SaBufferSlot* slot = sa_binary_slot(handle);
+    size_t start = 0;
+    if (!slot) { sa_file_set_error("invalid or closed BUFFER handle"); return NULL; }
+    if (!sa_binary_range(slot, offset, count, &start, NULL)) {
+        sa_file_set_error("file buffer range is out of bounds");
+        return NULL;
+    }
+    return slot->data + start;
+}
+
+long long sa_file_read_buffer(SaHandle handle, SaHandle buffer, long long offset, long long count) {
+    sa_file_clear_error();
+    SaFileSlot* slot = sa_file_slot(handle);
+    if (!slot) { sa_file_set_error("invalid or closed FILE handle"); return -1; }
+    unsigned char* data = sa_file_buffer_range(buffer, offset, count);
+    if (!data) return -1;
+    if (!count) return 0;
+    if (!sa_file_before_read(slot)) return -1;
+    size_t got = fread(data, 1, (size_t)count, slot->stream);
+    slot->pending_read = 1;
+    if (ferror(slot->stream)) {
+        sa_file_set_errno("read");
+        clearerr(slot->stream);
+        return -1;
+    }
+    return (long long)got;
+}
+
+long long sa_file_write_buffer(SaHandle handle, SaHandle buffer, long long offset, long long count) {
+    sa_file_clear_error();
+    SaFileSlot* slot = sa_file_slot(handle);
+    if (!slot) { sa_file_set_error("invalid or closed FILE handle"); return -1; }
+    const unsigned char* data = sa_file_buffer_range(buffer, offset, count);
+    if (!data) return -1;
+    if (!count) return 0;
+    if (!sa_file_before_write(slot)) return -1;
+    size_t written = fwrite(data, 1, (size_t)count, slot->stream);
+    if (written) slot->pending_write = 1;
+    if (written != (size_t)count) {
+        sa_file_set_errno("write");
+        clearerr(slot->stream);
+        return -1;
+    }
+    return (long long)written;
+}
+#endif
 
 int sa_file_seek(SaHandle handle, long long offset, const char* origin) {
     sa_file_clear_error();
@@ -3318,6 +4018,8 @@ int sa_file_close(SaHandle handle) {
     if (result != 0) { sa_file_set_errno("close"); return 0; }
     return 1;
 }
+
+SA_DEFINE_HANDLE_DROP(sa_file_drop, sa_file_drop_value, sa_file_close_owned, sa_file_close, sa_file_last_error)
 
 char* sa_file_read_text(const char* path) {
     SaHandle handle = sa_file_open(path, "READ");
@@ -4009,6 +4711,8 @@ int sa_gui_close(SaHandle window) {
 #endif
 }
 
+SA_DEFINE_HANDLE_DROP(sa_gui_window_drop, sa_gui_window_drop_value, sa_gui_window_close_owned, sa_gui_close, sa_gui_last_error)
+
 #if defined(_WIN32) || defined(SA_ENABLE_GUI_GTK)
 SaGuiWidgetSlot* sa_gui_live_widget_slot(SaHandle handle) {
     size_t index = 0;
@@ -4072,6 +4776,532 @@ int sa_gui_run(void) {
 }
 #endif
 
+#ifdef SA_ENABLE_DRAW
+#include <float.h>
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+#if !SDL_VERSION_ATLEAST(3, 4, 0)
+#error SYS.DRAW requires SDL 3.4 or later
+#endif
+
+#define SA_DRAW_WINDOW_COUNT 32
+#define SA_DRAW_TEXTURE_COUNT 256
+
+typedef struct {
+    SDL_Window* window;
+    SDL_Renderer* renderer;
+    SDL_WindowID id;
+    uint32_t generation;
+} SaDrawWindow;
+
+typedef struct {
+    SDL_Texture* texture;
+    SaDrawWindow* owner;
+    int width;
+    int height;
+    uint32_t generation;
+} SaDrawTexture;
+
+typedef struct {
+    SDL_WindowID window_id;
+    double x;
+    double y;
+    long long button;
+    SDL_Keycode key;
+    int repeat;
+    char* text;
+} SaDrawEvent;
+
+SaDrawWindow sa_draw_windows[SA_DRAW_WINDOW_COUNT];
+SaDrawTexture sa_draw_textures[SA_DRAW_TEXTURE_COUNT];
+SaDrawEvent sa_draw_event;
+int sa_draw_initialized;
+char sa_draw_error[512];
+
+int sa_draw_fail(const char* message) {
+    snprintf(sa_draw_error, sizeof(sa_draw_error), "%s", message);
+    return 0;
+}
+
+int sa_draw_status(int success) {
+    return success ? 1 : sa_draw_fail(SDL_GetError());
+}
+
+char* sa_draw_last_error(void) {
+    return sa_strdup(sa_draw_error);
+}
+
+SaDrawWindow* sa_draw_get_window(SaHandle handle) {
+    sa_draw_error[0] = '\0';
+    size_t index;
+    uint32_t generation;
+    if (sa_handle_parse(handle, SA_HANDLE_DRAW_WINDOW, SA_DRAW_WINDOW_COUNT, &index, &generation)) {
+        SaDrawWindow* slot = &sa_draw_windows[index];
+        if (slot->window && slot->generation == generation) return slot;
+    }
+    sa_draw_fail("invalid or closed DRAW_WINDOW handle");
+    return NULL;
+}
+
+SaDrawTexture* sa_draw_get_texture(SaHandle handle) {
+    sa_draw_error[0] = '\0';
+    size_t index;
+    uint32_t generation;
+    if (sa_handle_parse(handle, SA_HANDLE_DRAW_TEXTURE, SA_DRAW_TEXTURE_COUNT, &index, &generation)) {
+        SaDrawTexture* slot = &sa_draw_textures[index];
+        if (slot->texture && slot->generation == generation) return slot;
+    }
+    sa_draw_fail("invalid or closed DRAW_TEXTURE handle");
+    return NULL;
+}
+
+void sa_draw_destroy_texture(SaDrawTexture* slot) {
+    SDL_DestroyTexture(slot->texture);
+    slot->texture = NULL;
+    slot->owner = NULL;
+}
+
+void sa_draw_destroy_window(SaDrawWindow* slot) {
+    for (size_t i = 0; i < SA_DRAW_TEXTURE_COUNT; ++i) {
+        if (sa_draw_textures[i].owner == slot) sa_draw_destroy_texture(&sa_draw_textures[i]);
+    }
+    SDL_DestroyRenderer(slot->renderer);
+    SDL_DestroyWindow(slot->window);
+    slot->renderer = NULL;
+    slot->window = NULL;
+}
+
+void sa_draw_shutdown(void) {
+    for (size_t i = 0; i < SA_DRAW_WINDOW_COUNT; ++i) {
+        if (sa_draw_windows[i].window) sa_draw_destroy_window(&sa_draw_windows[i]);
+    }
+    free(sa_draw_event.text);
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}
+
+int sa_draw_positive_size(long long width, long long height) {
+    return width > 0 && width <= INT_MAX && height > 0 && height <= INT_MAX;
+}
+
+SaHandle sa_draw_window(const char* title, long long width, long long height) {
+    sa_draw_error[0] = '\0';
+    if (!sa_draw_positive_size(width, height)) return sa_draw_fail("invalid window dimensions");
+    for (size_t i = 0; i < SA_DRAW_WINDOW_COUNT; ++i) {
+        SaDrawWindow* slot = &sa_draw_windows[i];
+        if (slot->window) continue;
+        if (!sa_draw_initialized) {
+            SDL_SetMainReady();
+            if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) return sa_draw_status(0);
+            atexit(sa_draw_shutdown);
+            sa_draw_initialized = 1;
+        }
+        SDL_Window* window;
+        SDL_Renderer* renderer;
+        if (!SDL_CreateWindowAndRenderer(title ? title : "", (int)width, (int)height,
+                SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY, &window, &renderer)) {
+            return sa_draw_status(0);
+        }
+        if (!SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND)) {
+            sa_draw_status(0);
+            SDL_DestroyRenderer(renderer);
+            SDL_DestroyWindow(window);
+            return 0;
+        }
+        slot->window = window;
+        slot->renderer = renderer;
+        slot->id = SDL_GetWindowID(window);
+        if (++slot->generation == 0) slot->generation = 1;
+        return sa_handle_make(SA_HANDLE_DRAW_WINDOW, slot->generation, i);
+    }
+    return sa_draw_fail("too many open drawing windows");
+}
+
+int sa_draw_close(SaHandle window) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    if (!slot) return 0;
+    sa_draw_destroy_window(slot);
+    return 1;
+}
+
+int sa_draw_close_texture(SaHandle texture) {
+    SaDrawTexture* slot = sa_draw_get_texture(texture);
+    if (!slot) return 0;
+    sa_draw_destroy_texture(slot);
+    return 1;
+}
+
+SA_DEFINE_HANDLE_DROP(sa_draw_window_drop, sa_draw_window_drop_value, sa_draw_window_close_owned, sa_draw_close, sa_draw_error)
+SA_DEFINE_HANDLE_DROP(sa_draw_texture_drop, sa_draw_texture_drop_value, sa_draw_texture_close_owned, sa_draw_close_texture, sa_draw_error)
+
+long long sa_draw_window_id(SaHandle window) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    return slot ? (long long)slot->id : -1;
+}
+
+int sa_draw_set_title(SaHandle window, const char* title) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    return slot && sa_draw_status(SDL_SetWindowTitle(slot->window, title ? title : ""));
+}
+
+int sa_draw_set_fullscreen(SaHandle window, int enabled) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    return slot && sa_draw_status(SDL_SetWindowFullscreen(slot->window, enabled != 0));
+}
+
+int sa_draw_set_logical_size(SaHandle window, long long width, long long height) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    if (!slot) return 0;
+    if (width == 0 && height == 0) {
+        return sa_draw_status(SDL_SetRenderLogicalPresentation(slot->renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED));
+    }
+    if (!sa_draw_positive_size(width, height)) return sa_draw_fail("invalid logical drawing dimensions");
+    return sa_draw_status(SDL_SetRenderLogicalPresentation(slot->renderer, (int)width, (int)height, SDL_LOGICAL_PRESENTATION_LETTERBOX));
+}
+
+int sa_draw_set_vsync(SaHandle window, int enabled) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    return slot && sa_draw_status(SDL_SetRenderVSync(slot->renderer, enabled != 0));
+}
+
+long long sa_draw_output_dimension(SaHandle window, int horizontal) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    if (!slot) return -1;
+    int width, height;
+    if (!sa_draw_status(SDL_GetRenderOutputSize(slot->renderer, &width, &height))) return -1;
+    return horizontal ? width : height;
+}
+
+long long sa_draw_output_width(SaHandle window) { return sa_draw_output_dimension(window, 1); }
+long long sa_draw_output_height(SaHandle window) { return sa_draw_output_dimension(window, 0); }
+
+uint32_t sa_draw_channel(long long value) {
+    return value < 0 ? 0 : value > 255 ? 255 : (uint32_t)value;
+}
+
+long long sa_draw_rgba(long long red, long long green, long long blue, long long alpha) {
+    return (sa_draw_channel(red) << 24) | (sa_draw_channel(green) << 16)
+         | (sa_draw_channel(blue) << 8) | sa_draw_channel(alpha);
+}
+
+int sa_draw_color(SDL_Renderer* renderer, long long color) {
+    uint32_t rgba = (uint32_t)color;
+    return sa_draw_status(SDL_SetRenderDrawColor(renderer, (Uint8)(rgba >> 24), (Uint8)(rgba >> 16),
+                                                (Uint8)(rgba >> 8), (Uint8)rgba));
+}
+
+SDL_FColor sa_draw_vertex_color(long long color) {
+    uint32_t rgba = (uint32_t)color;
+    return (SDL_FColor){(Uint8)(rgba >> 24) / 255.0f, (Uint8)(rgba >> 16) / 255.0f,
+                        (Uint8)(rgba >> 8) / 255.0f, (Uint8)rgba / 255.0f};
+}
+
+int sa_draw_point_valid(double x, double y) {
+    /* Leave room for integer raster arithmetic and for rounding to float. */
+    const double limit = INT_MAX / 2;
+    return x >= -limit && x <= limit && y >= -limit && y <= limit;
+}
+
+int sa_draw_rectangle(SDL_FRect* rect, double x, double y, double width, double height) {
+    if (!(width >= FLT_MIN && height >= FLT_MIN)
+            || !sa_draw_point_valid(x, y) || !sa_draw_point_valid(x + width, y + height)) {
+        return sa_draw_fail("invalid drawing rectangle");
+    }
+    *rect = (SDL_FRect){(float)x, (float)y, (float)width, (float)height};
+    return 1;
+}
+
+int sa_draw_clear(SaHandle window, long long color) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    return slot && sa_draw_color(slot->renderer, color) && sa_draw_status(SDL_RenderClear(slot->renderer));
+}
+
+int sa_draw_present(SaHandle window) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    return slot && sa_draw_status(SDL_RenderPresent(slot->renderer));
+}
+
+int sa_draw_line(SaHandle window, double x1, double y1, double x2, double y2, long long color) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    if (!slot) return 0;
+    if (!sa_draw_point_valid(x1, y1) || !sa_draw_point_valid(x2, y2)) return sa_draw_fail("invalid line coordinates");
+    return sa_draw_color(slot->renderer, color)
+        && sa_draw_status(SDL_RenderLine(slot->renderer, (float)x1, (float)y1, (float)x2, (float)y2));
+}
+
+int sa_draw_rectangle_shape(SaHandle window, double x, double y, double width, double height, long long color, int fill) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    SDL_FRect rect;
+    if (!slot || !sa_draw_rectangle(&rect, x, y, width, height) || !sa_draw_color(slot->renderer, color)) return 0;
+    return sa_draw_status(fill ? SDL_RenderFillRect(slot->renderer, &rect) : SDL_RenderRect(slot->renderer, &rect));
+}
+
+int sa_draw_rect(SaHandle window, double x, double y, double width, double height, long long color) {
+    return sa_draw_rectangle_shape(window, x, y, width, height, color, 0);
+}
+
+int sa_draw_fill_rect(SaHandle window, double x, double y, double width, double height, long long color) {
+    return sa_draw_rectangle_shape(window, x, y, width, height, color, 1);
+}
+
+int sa_draw_fill_triangle(SaHandle window, double x1, double y1, double x2, double y2, double x3, double y3, long long color) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    if (!slot) return 0;
+    if (!sa_draw_point_valid(x1, y1) || !sa_draw_point_valid(x2, y2) || !sa_draw_point_valid(x3, y3)) {
+        return sa_draw_fail("invalid triangle coordinates");
+    }
+    SDL_FColor fill = sa_draw_vertex_color(color);
+    SDL_Vertex vertices[] = {
+        {{(float)x1, (float)y1}, fill, {0, 0}},
+        {{(float)x2, (float)y2}, fill, {0, 0}},
+        {{(float)x3, (float)y3}, fill, {0, 0}},
+    };
+    return sa_draw_status(SDL_RenderGeometry(slot->renderer, NULL, vertices, 3, NULL, 0));
+}
+
+int sa_draw_fill_circle(SaHandle window, double x, double y, double radius, long long color) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    if (!slot) return 0;
+    if (!(radius >= FLT_MIN) || !sa_draw_point_valid(x - radius, y - radius) || !sa_draw_point_valid(x + radius, y + radius)) {
+        return sa_draw_fail("invalid circle coordinates or radius");
+    }
+    enum { SEGMENTS = 64 };
+    SDL_Vertex vertices[SEGMENTS + 1];
+    int indices[SEGMENTS * 3];
+    SDL_FColor fill = sa_draw_vertex_color(color);
+    vertices[0] = (SDL_Vertex){{(float)x, (float)y}, fill, {0, 0}};
+    for (int i = 0; i < SEGMENTS; ++i) {
+        double angle = i * (6.283185307179586 / SEGMENTS);
+        vertices[i + 1] = (SDL_Vertex){{(float)(x + radius * cos(angle)), (float)(y + radius * sin(angle))}, fill, {0, 0}};
+        indices[3 * i] = 0;
+        indices[3 * i + 1] = i + 1;
+        indices[3 * i + 2] = ((i + 1) % SEGMENTS) + 1;
+    }
+    return sa_draw_status(SDL_RenderGeometry(slot->renderer, NULL, vertices, SEGMENTS + 1, indices, SEGMENTS * 3));
+}
+
+int sa_draw_set_clip(SaHandle window, long long x, long long y, long long width, long long height) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    if (!slot) return 0;
+    if (!sa_draw_positive_size(width, height) || x < INT_MIN || x > INT_MAX - width || y < INT_MIN || y > INT_MAX - height) {
+        return sa_draw_fail("invalid clipping rectangle");
+    }
+    SDL_Rect rect = {(int)x, (int)y, (int)width, (int)height};
+    return sa_draw_status(SDL_SetRenderClipRect(slot->renderer, &rect));
+}
+
+int sa_draw_reset_clip(SaHandle window) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    return slot && sa_draw_status(SDL_SetRenderClipRect(slot->renderer, NULL));
+}
+
+SaHandle sa_draw_load_texture(SaHandle window, const char* path) {
+    SaDrawWindow* owner = sa_draw_get_window(window);
+    if (!owner) return 0;
+    for (size_t i = 0; i < SA_DRAW_TEXTURE_COUNT; ++i) {
+        SaDrawTexture* slot = &sa_draw_textures[i];
+        if (slot->texture) continue;
+        SDL_Surface* pixels = SDL_LoadSurface(path);
+        if (!pixels) return sa_draw_status(0);
+        int width = pixels->w;
+        int height = pixels->h;
+        SDL_Texture* texture = SDL_CreateTextureFromSurface(owner->renderer, pixels);
+        if (!texture) sa_draw_status(0);
+        SDL_DestroySurface(pixels);
+        if (!texture) return 0;
+        slot->texture = texture;
+        slot->owner = owner;
+        slot->width = width;
+        slot->height = height;
+        if (++slot->generation == 0) slot->generation = 1;
+        return sa_handle_make(SA_HANDLE_DRAW_TEXTURE, slot->generation, i);
+    }
+    return sa_draw_fail("too many open drawing textures");
+}
+
+long long sa_draw_texture_width(SaHandle texture) {
+    SaDrawTexture* slot = sa_draw_get_texture(texture);
+    return slot ? slot->width : -1;
+}
+
+long long sa_draw_texture_height(SaHandle texture) {
+    SaDrawTexture* slot = sa_draw_get_texture(texture);
+    return slot ? slot->height : -1;
+}
+
+int sa_draw_blit_texture(SaHandle window, SaHandle texture, const double* source,
+                               double x, double y, double width, double height, double angle) {
+    SaDrawWindow* target = sa_draw_get_window(window);
+    if (!target) return 0;
+    SaDrawTexture* image = sa_draw_get_texture(texture);
+    if (!image) return 0;
+    if (image->owner != target) return sa_draw_fail("texture belongs to a different drawing window");
+    if (!isfinite(angle)) return sa_draw_fail("invalid texture rotation");
+    SDL_FRect output;
+    if (!sa_draw_rectangle(&output, x, y, width, height)) return 0;
+    SDL_FRect crop;
+    if (source && (!sa_draw_rectangle(&crop, source[0], source[1], source[2], source[3])
+            || source[0] < 0 || source[1] < 0 || source[0] + source[2] > image->width || source[1] + source[3] > image->height)) {
+        return sa_draw_fail("texture source rectangle is outside the image");
+    }
+    return sa_draw_status(SDL_RenderTextureRotated(target->renderer, image->texture, source ? &crop : NULL,
+                                                  &output, fmod(angle, 360.0), NULL, SDL_FLIP_NONE));
+}
+
+int sa_draw_blit(SaHandle window, SaHandle texture, double x, double y, double width, double height, double angle) {
+    return sa_draw_blit_texture(window, texture, NULL, x, y, width, height, angle);
+}
+
+int sa_draw_blit_region(SaHandle window, SaHandle texture, double sx, double sy, double sw, double sh,
+                        double x, double y, double width, double height, double angle) {
+    double source[] = {sx, sy, sw, sh};
+    return sa_draw_blit_texture(window, texture, source, x, y, width, height, angle);
+}
+
+enum {
+    SA_DRAW_EVENT_QUIT = 1,
+    SA_DRAW_EVENT_CLOSE = 2,
+    SA_DRAW_EVENT_RESIZE = 3,
+    SA_DRAW_EVENT_REDRAW = 4,
+    SA_DRAW_EVENT_KEY_DOWN = 5,
+    SA_DRAW_EVENT_KEY_UP = 6,
+    SA_DRAW_EVENT_MOUSE_MOVE = 7,
+    SA_DRAW_EVENT_MOUSE_DOWN = 8,
+    SA_DRAW_EVENT_MOUSE_UP = 9,
+    SA_DRAW_EVENT_MOUSE_WHEEL = 10,
+    SA_DRAW_EVENT_TEXT_INPUT = 11,
+};
+
+SaDrawWindow* sa_draw_find_window(SDL_WindowID id) {
+    for (size_t i = 0; i < SA_DRAW_WINDOW_COUNT; ++i) {
+        SaDrawWindow* slot = &sa_draw_windows[i];
+        if (slot->window && slot->id == id) return slot;
+    }
+    return NULL;
+}
+
+int sa_draw_translate_event(const SDL_Event* event) {
+    SaDrawEvent data = {0};
+    int type;
+    switch (event->type) {
+        case SDL_EVENT_QUIT:
+            return SA_DRAW_EVENT_QUIT;
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            type = SA_DRAW_EVENT_CLOSE;
+            data.window_id = event->window.windowID;
+            break;
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            type = SA_DRAW_EVENT_RESIZE;
+            data.window_id = event->window.windowID;
+            data.x = event->window.data1;
+            data.y = event->window.data2;
+            break;
+        case SDL_EVENT_WINDOW_EXPOSED:
+            type = SA_DRAW_EVENT_REDRAW;
+            data.window_id = event->window.windowID;
+            break;
+        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_KEY_UP:
+            type = event->type == SDL_EVENT_KEY_DOWN ? SA_DRAW_EVENT_KEY_DOWN : SA_DRAW_EVENT_KEY_UP;
+            data.window_id = event->key.windowID;
+            data.key = event->key.key;
+            data.repeat = event->key.repeat;
+            break;
+        case SDL_EVENT_MOUSE_MOTION:
+            type = SA_DRAW_EVENT_MOUSE_MOVE;
+            data.window_id = event->motion.windowID;
+            data.x = event->motion.x;
+            data.y = event->motion.y;
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            type = event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ? SA_DRAW_EVENT_MOUSE_DOWN : SA_DRAW_EVENT_MOUSE_UP;
+            data.window_id = event->button.windowID;
+            data.button = event->button.button;
+            data.x = event->button.x;
+            data.y = event->button.y;
+            break;
+        case SDL_EVENT_MOUSE_WHEEL: {
+            type = SA_DRAW_EVENT_MOUSE_WHEEL;
+            data.window_id = event->wheel.windowID;
+            int direction = event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1;
+            data.x = event->wheel.x * direction;
+            data.y = event->wheel.y * direction;
+            break;
+        }
+        case SDL_EVENT_TEXT_INPUT:
+            type = SA_DRAW_EVENT_TEXT_INPUT;
+            data.window_id = event->text.windowID;
+            break;
+        default:
+            return 0;
+    }
+    SaDrawWindow* slot = sa_draw_find_window(data.window_id);
+    if (!slot) return 0;
+    if (type >= SA_DRAW_EVENT_MOUSE_MOVE && type <= SA_DRAW_EVENT_MOUSE_UP) {
+        float x, y;
+        if (!SDL_RenderCoordinatesFromWindow(slot->renderer, (float)data.x, (float)data.y, &x, &y)) {
+            sa_draw_status(0);
+            return -1;
+        }
+        data.x = x;
+        data.y = y;
+    }
+    if (type == SA_DRAW_EVENT_TEXT_INPUT) data.text = sa_strdup(event->text.text);
+    sa_draw_event = data;
+    return type;
+}
+
+long long sa_draw_wait_event(long long timeout_ms) {
+    sa_draw_error[0] = '\0';
+    free(sa_draw_event.text);
+    sa_draw_event = (SaDrawEvent){0};
+    if (timeout_ms < -1 || timeout_ms > INT_MAX) {
+        sa_draw_fail("invalid drawing event timeout");
+        return -1;
+    }
+    size_t n = 0;
+    while (n < SA_DRAW_WINDOW_COUNT && !sa_draw_windows[n].window) ++n;
+    if (n == SA_DRAW_WINDOW_COUNT) return 0;
+
+    Uint64 start = SDL_GetTicks();
+    int remaining = (int)timeout_ms;
+    for (;;) {
+        SDL_Event event;
+        if (timeout_ms < 0) {
+            if (!SDL_WaitEvent(&event)) {
+                sa_draw_status(0);
+                return -1;
+            }
+        } else if (!SDL_WaitEventTimeout(&event, remaining)) {
+            return 0;
+        }
+        int type = sa_draw_translate_event(&event);
+        if (type != 0) return type;
+        if (timeout_ms > 0) {
+            Uint64 elapsed = SDL_GetTicks() - start;
+            if (elapsed >= (Uint64)timeout_ms) return 0;
+            remaining = (int)(timeout_ms - (long long)elapsed);
+        }
+    }
+}
+
+long long sa_draw_poll_event(void) { return sa_draw_wait_event(0); }
+long long sa_draw_event_window_id(void) { return sa_draw_event.window_id; }
+double sa_draw_event_x(void) { return sa_draw_event.x; }
+double sa_draw_event_y(void) { return sa_draw_event.y; }
+long long sa_draw_event_button(void) { return sa_draw_event.button; }
+int sa_draw_event_repeat(void) { return sa_draw_event.repeat; }
+char* sa_draw_event_key(void) { return sa_strdup(sa_draw_event.key ? SDL_GetKeyName(sa_draw_event.key) : ""); }
+char* sa_draw_event_text(void) { return sa_strdup(sa_draw_event.text); }
+
+int sa_draw_text_input(SaHandle window, int enabled) {
+    SaDrawWindow* slot = sa_draw_get_window(window);
+    return slot && sa_draw_status(enabled ? SDL_StartTextInput(slot->window) : SDL_StopTextInput(slot->window));
+}
+
+#endif /* SA_ENABLE_DRAW */
+
 void sa_print_string(const char* value) {
     printf("%s\n", value ? value : "");
 }
@@ -4084,6 +5314,7 @@ void sa_print_double(double value) {
     printf("%.15g\n", value);
 }
 
+/* 旧静态库中的 INPUT 会链接这个定长缓冲区入口。 */
 void sa_read_line(char* buffer, size_t size) {
     if (!fgets(buffer, (int)size, stdin)) {
         buffer[0] = '\0';
@@ -4093,6 +5324,49 @@ void sa_read_line(char* buffer, size_t size) {
     while (len > 0 && (buffer[len - 1] == '\n' || buffer[len - 1] == '\r')) {
         buffer[--len] = '\0';
     }
+}
+
+char* sa_input_line(const char* prompt) {
+    fputs(prompt ? prompt : "", stdout);
+    fflush(stdout);
+
+    size_t capacity = 128;
+    size_t length = 0;
+    char* line = (char*)malloc(capacity);
+    if (!line) goto out_of_memory;
+
+    int byte;
+    while ((byte = fgetc(stdin)) != EOF && byte != '\n') {
+        if (length + 1 == capacity) {
+            if (capacity > SIZE_MAX / 2) goto out_of_memory;
+            capacity *= 2;
+            char* grown = (char*)realloc(line, capacity);
+            if (!grown) goto out_of_memory;
+            line = grown;
+        }
+        line[length++] = (char)byte;
+    }
+    if (ferror(stdin)) length = 0;
+    while (length > 0 && line[length - 1] == '\r') length--;
+    line[length] = '\0';
+    return line;
+
+out_of_memory:
+    free(line);
+    fputs("SonAlgebraic runtime: out of memory\n", stderr);
+    exit(1);
+}
+
+long long sa_input_long(const char* text) {
+    char* end;
+    errno = 0;
+    long long integer = strtoll(text, &end, 10);
+    if (end != text && end[strspn(end, " \t\n\r\v\f")] == '\0') {
+        return errno == ERANGE ? 0 : integer;
+    }
+    /* 其它数值写法沿用 NUMBER；先检查范围，再向零截断。 */
+    double number = sa_number(text);
+    return number >= (double)LLONG_MIN && number < -(double)LLONG_MIN ? (long long)number : 0;
 }
 
 void sa_cls(void) {
@@ -4154,9 +5428,8 @@ typedef struct {
     int live;
     uint32_t generation;
     int status;
-    /* 结果类型在编译期已知、运行时不记，只需一个标志区分「result 里躺着的是不是需要
-     * free 的堆字符串」——NUM/HANDLE 是值语义，STRING 是 move 进来的独占指针。 */
-    int has_string_result;
+    /* 析构器使用指针 ABI；取走结果时摘除，未取走就释放时按实际拥有类型销毁。 */
+    void (*result_drop)(void*);
     union {
         double d;
         long long i;
@@ -4204,7 +5477,7 @@ SaAsyncSlot* sa_async_slot(SaHandle handle) {
 
 /* 释放槽位持有的资源。已 CONSUMED 的字符串结果所有权已交出，这里不能再碰。 */
 void sa_async_slot_dispose(SaAsyncSlot* slot) {
-    if (slot->has_string_result && slot->status == SA_PROMISE_FULFILLED) free(slot->result.s);
+    if (slot->result_drop && slot->status == SA_PROMISE_FULFILLED) slot->result_drop(&slot->result);
     sa_error_clear(&slot->error);
     free(slot->io_data);
     sa_net_io_abandon(slot);   /* CONNECT 的游离 fd 在这里关掉；其他 op 的 fd 归句柄所有，不碰 */
@@ -4216,7 +5489,7 @@ void sa_async_slot_dispose(SaAsyncSlot* slot) {
     }
     slot->live = 0;
     slot->status = SA_PROMISE_PENDING;
-    slot->has_string_result = 0;
+    slot->result_drop = NULL;
     slot->result.s = NULL;
     slot->error = (SaError){0};
     slot->waiter = 0;
@@ -4239,7 +5512,7 @@ SaHandle sa_promise_alloc(SaCoroBase* coro) {
         if (++slot->generation == 0) slot->generation = 1;
         slot->live = 1;
         slot->status = SA_PROMISE_PENDING;
-        slot->has_string_result = 0;
+        slot->result_drop = NULL;
         slot->result.i = 0;
         slot->error = (SaError){0};
         slot->coro = coro;
@@ -4301,13 +5574,30 @@ void sa_promise_fulfill_handle(SaHandle promise, SaHandle value) {
     sa_promise_settle(slot, SA_PROMISE_FULFILLED);
 }
 
+void sa_promise_fulfill_owned_handle(SaHandle promise, SaHandle value, void (*drop)(void*)) {
+    SaAsyncSlot* slot = sa_async_slot(promise);
+    if (!slot || slot->status != SA_PROMISE_PENDING) {
+        if (drop) drop(&value);
+        return;
+    }
+    slot->result.h = value;
+    slot->result_drop = drop;
+    sa_promise_settle(slot, SA_PROMISE_FULFILLED);
+}
+
+void sa_promise_drop_string(void* value) {
+    char** text = (char**)value;
+    free(*text);
+    *text = NULL;
+}
+
 /* STRING 结果：接管 value 的所有权（move）。协程帧清理时已把这个指针排除在外，故不会
  * double-free；slot 持有它直到被 take 走或 promise 销毁。 */
 void sa_promise_fulfill_str(SaHandle promise, char* value) {
     SaAsyncSlot* slot = sa_async_slot(promise);
     if (!slot || slot->status != SA_PROMISE_PENDING) { free(value); return; }
     slot->result.s = value;
-    slot->has_string_result = 1;
+    slot->result_drop = sa_promise_drop_string;
     sa_promise_settle(slot, SA_PROMISE_FULFILLED);
 }
 
@@ -4372,6 +5662,8 @@ double sa_promise_take_double(SaHandle promise) {
 SaHandle sa_promise_take_handle(SaHandle promise) {
     SaAsyncSlot* slot = sa_promise_require(promise);
     SaHandle value = slot->result.h;
+    slot->result.h = 0;
+    slot->result_drop = NULL;
     slot->status = SA_PROMISE_CONSUMED;
     return value;
 }
@@ -4381,13 +5673,15 @@ char* sa_promise_take_str(SaHandle promise) {
     SaAsyncSlot* slot = sa_promise_require(promise);
     char* value = slot->result.s;
     slot->result.s = NULL;
-    slot->has_string_result = 0;
+    slot->result_drop = NULL;
     slot->status = SA_PROMISE_CONSUMED;
     return value;
 }
 
 void sa_promise_take_void(SaHandle promise) {
     SaAsyncSlot* slot = sa_promise_require(promise);
+    if (slot->result_drop) slot->result_drop(&slot->result);
+    slot->result_drop = NULL;
     slot->status = SA_PROMISE_CONSUMED;
 }
 
@@ -4568,6 +5862,7 @@ int sa_net_io_try_complete(SaHandle promise) {
         SaHandle stream = sa_net_take_stream(fd);
         slot->io_op = 0;
         sa_promise_fulfill_handle(promise, stream);
+        if (stream) sa_net_store_peer((struct sockaddr*)&peer, peer_len);
         return 1;
     }
 

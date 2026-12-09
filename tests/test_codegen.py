@@ -53,7 +53,7 @@ def test_ref_param_generates_pointer_call() -> None:
 """
     c = compile_c(source)
     assert "static void sa_bump(long long* sa_value)" in c
-    assert "(*sa_value) = ((*sa_value) + 1);" in c
+    assert "(*sa_value) = ((*sa_value) + 1LL);" in c
     assert "sa_bump(&(sa_x));" in c
 
 
@@ -121,7 +121,7 @@ def test_entity_array_field_keeps_dimension() -> None:
 """
     c = compile_c(source)
     assert "double data[3];" in c
-    assert "sa_t.data[0] = 1.5;" in c
+    assert "sa_t.data[0LL] = 1.5;" in c
 
 
 def test_entity_string_fields_are_managed() -> None:
@@ -406,7 +406,7 @@ def test_deref_and_address_of() -> None:
 '''
     c = compile_c(source)
     assert "sa_p = (&sa_x);" in c
-    assert "(*(" in c and ")) = 100;" in c
+    assert "(*(" in c and ")) = 100LL;" in c
 
 
 def test_cast_between_ptr_and_cptr() -> None:

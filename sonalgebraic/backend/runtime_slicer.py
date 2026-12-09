@@ -31,8 +31,8 @@ from .c_runtime import RUNTIME_IMPL, RUNTIME_PRELUDE
 # 运行时内部符号的两种命名：函数/变量用 sa_xxx，宏和枚举常量用 SA_XXX
 _SYMBOL_RE = re.compile(r"\b(sa_[a-z0-9_]+|SA_[A-Z0-9_]+)\b")
 _FEATURE_RE = re.compile(r"SA_ENABLE_([A-Z_]+)")
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_C_COMMENT_OR_LITERAL_RE = re.compile(r'''("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|/\*.*?\*/|//[^\n]*''', re.DOTALL)
+_LLVM_SYMBOL_RE = re.compile(r'"[^"\n]*"|;[^\n]*|@((?:sa_[a-z0-9_]+|SA_[A-Z0-9_]+))\b')
 
 # feature 宏名 -> runtime_features_for_program() 用的小写 feature 名。
 # GUI_GTK 不在此列：它不是程序特性，是构建期对宿主 GTK 的探测结果，
@@ -45,7 +45,9 @@ _FEATURE_NAMES = {
     "BINARY": "binary",
     "LIST": "list",
     "MAP": "map",
+    "CONTAINER": "container",
     "GUI": "gui",
+    "DRAW": "draw",
     "ASYNC": "async",
 }
 
@@ -72,13 +74,14 @@ def _strip_comments(text: str) -> str:
     「sa_binary_range 同样写法」，不剥的话扫到这个名字就会把整个 BINARY 区
     拖进闭包，按需注入直接失效。
     """
-    return _LINE_COMMENT_RE.sub("", _BLOCK_COMMENT_RE.sub("", text))
+    return _C_COMMENT_OR_LITERAL_RE.sub(lambda match: match[1] if match[1] is not None else " ", text)
 
 
 def _symbols_in(text: str) -> set[str]:
     # SA_ENABLE_* 是 codegen 发的 feature 宏，不是运行时定义的符号，
     # 留在依赖里会永远找不到提供者。
-    return {name for name in _SYMBOL_RE.findall(_strip_comments(text)) if not name.startswith("SA_ENABLE_")}
+    code = _C_COMMENT_OR_LITERAL_RE.sub(" ", text)
+    return {name for name in _SYMBOL_RE.findall(code) if not name.startswith("SA_ENABLE_")}
 
 
 def _defined_globals(text: str) -> set[str]:
@@ -203,6 +206,20 @@ def _closes(chunk: list[str]) -> bool:
     return text.endswith((";", "}"))
 
 
+def _macro_generated(clean: str) -> set[str]:
+    """顶层宏调用展开出来的函数名。
+
+    BINARY 的 12 个 pack/unpack 和各资源 kind 的 drop 三件套都没有可扫描的定义行，
+    名字只出现在宏实参里：`SA_BIN_PACK_FN(sa_binary_pack_u16_le, 2, 0)`、
+    `SA_DEFINE_HANDLE_DROP(sa_file_drop, sa_file_drop_value, sa_file_close_owned, ...)`。
+    实参里顺带被算进来的既有符号（closer、错误缓冲）本来就定义在同一段代码里，重复登记不影响取舍。
+    """
+    names: set[str] = set()
+    for arguments in re.findall(r"^SA_[A-Z0-9_]+\((.*)\)\s*$", clean, re.MULTILINE):
+        names |= set(re.findall(r"\bsa_[a-z0-9_]+\b", arguments))
+    return names
+
+
 def _provides_of(text: str) -> set[str]:
     """片段定义了哪些符号。
 
@@ -213,8 +230,10 @@ def _provides_of(text: str) -> set[str]:
     if clean.lstrip().startswith("enum"):
         return set(re.findall(r"\b(SA_[A-Z0-9_]+)\b", clean))
     if clean.lstrip().startswith("#"):
-        # 平台 guard 块：块里定义的函数全算它提供的
-        return set(re.findall(r"^(?:static\s+)?[A-Za-z_][\w\s\*]*?\b(sa_[a-z0-9_]+)\s*\(", clean, re.MULTILINE))
+        # 平台 guard 块：块里定义的函数全算它提供的。纯宏定义块提供的是宏名本身——
+        # 宏体里的函数带缩进，扫不到定义行，引用方要的也是宏名。
+        return (set(re.findall(r"^(?:static\s+)?[A-Za-z_][\w\s\*]*?\b(sa_[a-z0-9_]+)\s*\(", clean, re.MULTILINE))
+                | set(re.findall(r"^#define\s+(sa_[a-z0-9_]+|SA_[A-Z0-9_]+)", clean, re.MULTILINE)))
     return {_fragment_name(text)}
 
 
@@ -250,8 +269,7 @@ def fragments() -> tuple[Fragment, ...]:
                 provides |= set(re.findall(r"^#define\s+(sa_[a-z0-9_]+|SA_[A-Z0-9_]+)", clean, re.MULTILINE))
                 provides |= set(re.findall(r"^\s*(SA_[A-Z0-9_]+)\s*=", clean, re.MULTILINE))
                 provides |= _defined_globals(text)
-                # 宏展开生成的函数：SA_BIN_PACK_FN(sa_binary_pack_u16_le, 2, 0)
-                provides |= set(re.findall(r"^SA_BIN_(?:UN)?PACK_FN\((sa_[a-z0-9_]+)", clean, re.MULTILINE))
+                provides |= _macro_generated(clean)
                 result.append(
                     Fragment(
                         name=f"feature:{'|'.join(sorted(names))}@{first + 1}",
@@ -328,3 +346,8 @@ def runtime_impl_for(roots: set[str], features: set[str]) -> str:
 def runtime_symbols_in(text: str) -> set[str]:
     """从生成的 C 代码里挑出用到的运行时符号，作为闭包的根。"""
     return _symbols_in(text)
+
+
+def runtime_symbols_in_ir(text: str) -> set[str]:
+    """LLVM IR 的全局符号有 @ 前缀；字符串及分号后注释不参与依赖。"""
+    return {match[1] for match in _LLVM_SYMBOL_RE.finditer(text) if match[1] is not None}

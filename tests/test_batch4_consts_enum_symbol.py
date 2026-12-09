@@ -1,9 +1,16 @@
 """第四批语言特性测试：完整集内置常量 + 枚举 + SYMBOL 代数。"""
 from __future__ import annotations
 
-from conftest import compile_c, expect_error
+import math
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from conftest import build_temp, compile_c, expect_error, requires_c_compiler, requires_native_compiler
 from sonalgebraic.frontend.parser import parse_program
 from sonalgebraic.analysis.semantics import check_program
+from sonalgebraic.driver.compiler import build_exe
 
 
 def _wrap(decls: str, body: str, uses: str = "") -> str:
@@ -51,6 +58,55 @@ def test_pi_still_works() -> None:
     assert "3.14159265358979323846" in c
 
 
+# --- SYS.MATH.SQRT ---
+
+@pytest.mark.parametrize("backend", [
+    pytest.param("c", marks=requires_c_compiler),
+    pytest.param("native", marks=requires_native_compiler),
+])
+def test_math_sqrt_runs(backend: str) -> None:
+    source = _wrap(
+        "10 DIM f AS NUM AS FLOAT AS VAR\n20 DIM i AS NUM AS LONG AS VAR",
+        "210 f = 2.25\n220 i = 9\n230 PRINT Roots.sqrt(i)\n240 PRINT Roots.SQRT(f)\n"
+        "250 PRINT Roots.SQRT(0.0)\n260 PRINT Roots.SQRT(-1)",
+        uses="5 USE SYS.MATH AS Roots",
+    )
+    with build_temp("sonalgebraic-sqrt-") as temp:
+        src = Path(temp) / "sqrt.sa"
+        src.write_text(source, encoding="utf-8")
+        exe = Path(temp) / "sqrt.exe"
+        build_exe(src, exe, keep_c=False, backend=backend)
+        result = subprocess.run([str(exe)], text=True, capture_output=True, check=True)
+    whole, fractional, zero, negative = result.stdout.splitlines()
+    assert tuple(map(float, (whole, fractional, zero))) == (3.0, 1.5, 0.0)
+    # Windows CRT 可能输出 -nan(ind)，Python 的 float 只接受带可选符号的 nan。
+    assert math.isnan(float(negative.partition("(")[0]))
+
+
+@pytest.mark.parametrize(("argument", "message"), [
+    ("", "需要 1 个参数"),
+    ("1, 2", "需要 1 个参数"),
+    ("TRUE", "参数必须是 NUM 标量"),
+    ("xs", "参数必须是 NUM 标量"),
+    ("sym", "参数必须是 NUM 标量"),
+    ('"4"', "参数必须是 NUM 标量"),
+])
+def test_math_sqrt_rejects_invalid_arguments(argument: str, message: str) -> None:
+    expect_error(_wrap(
+        "10 DIM xs[2] AS NUM AS LONG AS VAR\n20 DIM sym AS SYMBOL AS VAR",
+        f"210 PRINT M.SQRT({argument})",
+        uses="5 USE SYS.MATH AS M",
+    ), message)
+
+
+def test_math_pow_rejects_array_arguments() -> None:
+    expect_error(_wrap(
+        "10 DIM xs[2] AS NUM AS LONG AS VAR",
+        "210 PRINT M.POW(xs, 2)",
+        uses="5 USE SYS.MATH AS M",
+    ), "参数必须是数值或 SYMBOL 标量")
+
+
 # --- 枚举 ---
 
 def test_enum_members_get_incrementing_values() -> None:
@@ -67,7 +123,7 @@ def test_enum_members_get_incrementing_values() -> None:
 240 END
 """
     c = compile_c(source)
-    assert "sa_c = 1;" in c  # GREEN = 1
+    assert "sa_c = 1LL;" in c  # GREEN = 1
 
 
 def test_enum_last_member_value() -> None:
@@ -85,7 +141,7 @@ def test_enum_last_member_value() -> None:
 240 END
 """
     c = compile_c(source)
-    assert "sa_d = 3;" in c  # RIGHT = 3
+    assert "sa_d = 3LL;" in c  # RIGHT = 3
 
 
 def test_duplicate_enum_member_rejected() -> None:

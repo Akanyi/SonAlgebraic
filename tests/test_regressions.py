@@ -14,11 +14,11 @@ from pathlib import Path
 
 import pytest
 
-from conftest import REPO_ROOT, build_temp, expect_error, requires_c_compiler
+from conftest import REPO_ROOT, build_temp, expect_error, requires_c_compiler, requires_native_compiler
 from sonalgebraic.analysis.diagnostics import Diagnostic, render_diagnostics
 from sonalgebraic.backend import c_runtime
 from sonalgebraic.core.errors import SonCompileError
-from sonalgebraic.driver.compiler import build_exe, compile_to_c
+from sonalgebraic.driver.compiler import build_exe
 from sonalgebraic.driver.formatter import renumber_source
 from sonalgebraic.packaging.spkg import _safe_member_path, pack_spkg
 from sonalgebraic.packaging.toolchain import link_library_args
@@ -391,34 +391,42 @@ _TWO_INPUTS_SOURCE = """10 USE SYS.IO AS CONSOLE
 """
 
 
-def test_repeated_input_gets_distinct_buffers(tmp_path: Path) -> None:
-    """同一个块里读两次输入，以前生成两个同名的 char[4096]，C 编译器直接拒绝。
-
-    缓冲区名曾经硬编码成 sa_input_buf，所以任何「先问名字再问年龄」的程序都编不过。
-    native 后端用 alloca 天然唯一，只有 C 后端踩这个坑。
-    """
-    source = tmp_path / "two_inputs.sa"
-    source.write_text(_TWO_INPUTS_SOURCE, encoding="utf-8")
-    generated = tmp_path / "two_inputs.c"
-    compile_to_c(source, generated)
-
-    buffers = re.findall(r"char (\w+)\[4096\];", generated.read_text(encoding="utf-8"))
-    assert len(buffers) == 3, f"三条 INPUT 应各自声明缓冲区，实际 {buffers}"
-    assert len(set(buffers)) == 3, f"缓冲区重名: {buffers}"
+@pytest.mark.parametrize("declaration", ["value AS BOOL", "value[2] AS STRING", "value[2] AS NUM AS LONG"])
+def test_input_requires_a_scalar_string_or_number(declaration: str) -> None:
+    expect_error(
+        '10 USE SYS.IO AS CONSOLE\n20 SUB main AS PUBLIC AS VOID\n'
+        f'30 DIM {declaration}\n40 CONSOLE.INPUT "", value\n50 .ENDSUB\n60 CALL main\n70 END\n',
+        "IO.INPUT 的目标必须是 STRING 或 NUM 标量",
+    )
 
 
-@requires_c_compiler
 @pytest.mark.e2e
-def test_repeated_input_compiles_and_runs(tmp_path: Path) -> None:
-    """光比对生成的 C 不够硬——真正的判据是 C 编译器收不收。"""
-    source = tmp_path / "two_inputs.sa"
-    source.write_text(_TWO_INPUTS_SOURCE, encoding="utf-8")
-    exe = tmp_path / ("two_inputs.exe" if sys.platform == "win32" else "two_inputs")
-    build_exe(source, exe, keep_c=False)
+@pytest.mark.parametrize("backend", [
+    pytest.param("c", marks=requires_c_compiler),
+    pytest.param("native", marks=requires_native_compiler),
+])
+def test_repeated_input_compiles_and_runs(backend: str) -> None:
+    with build_temp("sonalgebraic-input-") as directory:
+        source = Path(directory) / "input.sa"
+        source.write_text(_TWO_INPUTS_SOURCE, encoding="utf-8")
+        exe = source.with_suffix(".exe")
+        build_exe(source, exe, keep_c=False, backend=backend)
 
-    proc = subprocess.run([str(exe)], input="LANS\nHangzhou\n30\n", text=True, capture_output=True)
-    assert proc.returncode == 0, proc.stderr
-    assert "LANS Hangzhou 30" in proc.stdout
+        name = "x" * 5000 + "end"
+        for age, expected in (
+            ("9007199254740993", "9007199254740993"),
+            ("9223372036854775807", "9223372036854775807"),
+            ("-9223372036854775808", "-9223372036854775808"),
+            ("9223372036854775808", "0"),
+            ("nan", "0"),
+            ("1.25e2", "125"),
+            ("", "0"),
+        ):
+            proc = subprocess.run(
+                [str(exe)], input=f"{name}\r\nHangzhou\r\n{age}".encode("ascii"), capture_output=True, timeout=10,
+            )
+            assert proc.returncode == 0, proc.stderr
+            assert proc.stdout.decode("ascii").splitlines() == [f"name: city: age: {name} Hangzhou {expected}"]
 
 
 # --------------------------------------------------------------------------
@@ -445,6 +453,17 @@ def test_native_backend_supports_float_subtype() -> None:
     assert "fptrunc double" in ir             # 1.5 收窄成 float
     assert "store float" in ir
     assert "fptosi double" not in ir          # 旧 bug 指纹：把 1.5 当整数存
+
+
+@pytest.mark.parametrize("value", ["18446744073709551616", "0x10000000000000000"])
+def test_check_rejects_integer_literals_wider_than_long(tmp_path: Path, value: str) -> None:
+    source = tmp_path / "integer.sa"
+    source.write_text(f"10 SUB main AS PUBLIC AS VOID\n20 PRINT {value}\n30 .ENDSUB\n40 CALL main\n50 END\n", encoding="utf-8")
+
+    result = _sonc("check", str(source), "--json")
+
+    assert result.returncode == 1
+    assert "整数字面量超出 64 位范围" in json.loads(result.stdout)[0]["message"]
 
 
 def test_native_and_or_short_circuit_in_ir() -> None:
@@ -487,6 +506,12 @@ _DIFFERENTIAL_PROGRAMS = {
         "60 IF a <> 0 AND b <> 0 AND b / a > 1 THEN\n70 PRINT 8\n80 ELSE\n90 PRINT 9\n100 END IF\n"
         "110 .ENDSUB\n120 CALL main\n130 END"
     ),
+    "short_circuit_owned_rhs": (
+        "10 USE SYS.STRING AS S\n20 SUB main AS PUBLIC AS VOID\n"
+        '30 PRINT FALSE AND S.LENGTH(S.UPPER("abc")) > 0\n'
+        '40 PRINT TRUE AND (FALSE OR S.LENGTH(S.UPPER("abc")) = 3)\n'
+        "50 .ENDSUB\n60 CALL main\n70 END"
+    ),
     "arithmetic": (
         "10 DIM x AS NUM AS DOUBLE AS VAR\n20 SUB main AS PUBLIC AS VOID\n"
         "30 x = 7.5\n40 PRINT x * 2.0\n50 PRINT 10 / 4\n60 .ENDSUB\n70 CALL main\n80 END"
@@ -496,6 +521,17 @@ _DIFFERENTIAL_PROGRAMS = {
         "10 DIM f AS NUM AS FLOAT AS VAR\n20 SUB main AS PUBLIC AS VOID\n"
         "30 f = 1.5\n40 PRINT f\n50 f = f * 2.0\n60 PRINT f\n70 PRINT f + 1\n"
         "80 .ENDSUB\n90 CALL main\n100 END"
+    ),
+    "integer_width_and_operators": (
+        "10 SUB main AS PUBLIC AS VOID\n20 PRINT 012\n30 PRINT 50000 * 50000\n40 PRINT 1 SHL 40\n"
+        "50 PRINT TRUE SHL 40\n60 PRINT 0x80000000 > -1\n70 PRINT BNOT TRUE\n80 PRINT -17 % 4\n"
+        "90 PRINT (-9_223_372_036_854_775_808) / 2\n100 DIM tree AS SYMBOL AS VAR\n"
+        "110 tree = 1_000\n120 PRINT EVAL(tree)\n130 .ENDSUB\n140 CALL main\n150 END"
+    ),
+    "floating_point_comparisons": (
+        "10 SUB main AS PUBLIC AS VOID\n20 DIM f AS NUM AS FLOAT AS VAR\n30 f = 16777216\n"
+        "40 PRINT f = 16777217\n50 PRINT f = 16777217.0\n60 DIM n AS NUM AS DOUBLE AS VAR\n"
+        "70 n = 0.0 / 0.0\n80 PRINT n != n\n90 PRINT NOT n\n100 .ENDSUB\n110 CALL main\n120 END"
     ),
 }
 
@@ -534,6 +570,14 @@ def test_c_and_native_backends_agree(name: str) -> None:
     assert outputs["c"] == outputs["native"], (
         f"两个后端输出不一致\nC:\n{outputs['c']}\nnative:\n{outputs['native']}"
     )
+    if name == "integer_width_and_operators":
+        assert outputs["c"].splitlines() == [
+            "12", "2500000000", "1099511627776", "1099511627776", "1", "-2", "-1", "-4611686018427387904", "1000",
+        ]
+    elif name == "floating_point_comparisons":
+        assert outputs["c"].splitlines() == ["1", "0", "1", "0"]
+    elif name == "short_circuit_owned_rhs":
+        assert outputs["c"].splitlines() == ["0", "1"]
 
 
 @pytest.mark.parametrize("link_libs", [[], ["m", "custom_math"]])

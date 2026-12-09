@@ -282,8 +282,9 @@ def check_layout(report: Report, app: Path) -> None:
         )
 
 
-def check_cli_surface(report: Report, sonc: Path, app: Path) -> None:
+def check_cli_surface(report: Report, sonc: Path, app: Path) -> bool:
     section("CLI 表层")
+    has_compiler = False
 
     with check(report, "sonc --version"):
         out = assert_ok(run([str(sonc), "--version"], timeout=120), "--version")
@@ -296,14 +297,18 @@ def check_cli_surface(report: Report, sonc: Path, app: Path) -> None:
 
     with check(report, "sonc doctor 认出自己是安装包"):
         # 守 sdk_env.sdk_home() 的 bin 布局判定：认错了会给出方向相反的补救提示
-        out = assert_ok(run([str(sonc), "doctor"], timeout=120), "doctor")
+        out = assert_ok(run([str(sonc), "doctor"], timeout=900), "doctor")
         # 冻结程序通过 resolve() 定位自身；临时目录可能含 Windows 8.3 短路径或目录别名。
         expected = app.resolve()
         assert str(expected).casefold() in out.casefold(), f"doctor 没报出安装目录 {expected!s}（原路径 {app!s}）:\n{out}"
+        for module in ("SYS.NET", "SYS.GUI", "SYS.DRAW"):
+            assert f"{module}:" in out, f"doctor 缺少 {module} 依赖报告:\n{out}"
+        has_compiler = "状态: 就绪" in out
 
     with check(report, "未知子命令退出码非 0"):
         proc = run([str(sonc), "definitely-not-a-command"], timeout=120)
         assert proc.returncode != 0, "未知命令居然成功了"
+    return has_compiler
 
 
 def check_frontend(report: Report, sonc: Path, app: Path, work: Path) -> None:
@@ -492,7 +497,7 @@ def check_toolchain_isolation(report: Report, sonc: Path, app: Path, work: Path)
     env = isolated_path_env()
 
     with check(report, "屏蔽系统 PATH 后仍能找到自带 zig"):
-        proc = run([str(sonc), "doctor"], timeout=180, env=env)
+        proc = run([str(sonc), "doctor"], timeout=900, env=env)
         assert_ok(proc, "doctor（隔离 PATH）")
         expected = toolchain.resolve()
         assert str(expected).casefold() in proc.stdout.casefold(), f"doctor 没报出自带工具链 {expected!s}（原路径 {toolchain!s}）:\n{proc.stdout}"
@@ -643,10 +648,7 @@ def main() -> int:
             raise SystemExit(summarize(report))
 
         check_layout(report, app)
-        check_cli_surface(report, sonc, app)
-
-        doctor = run([str(sonc), "doctor"], timeout=120)
-        has_compiler = "状态: 就绪" in doctor.stdout
+        has_compiler = check_cli_surface(report, sonc, app)
 
         check_frontend(report, sonc, app, work)
         check_codegen(report, sonc, app, work)

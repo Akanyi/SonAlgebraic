@@ -38,6 +38,7 @@
     {"path": "platform/desktop.sa", "title": "剪贴板与系统消息框", "kind": "program", "run": "manual", "reason": "改写剪贴板并弹出消息框，需要桌面会话和人工操作"},
     {"path": "platform/gui_hello.sa", "title": "窗口控件与事件循环", "kind": "program", "run": "manual", "reason": "打开窗口并等待交互，需用户关闭窗口"},
     {"path": "platform/gui_callbacks.sa", "title": "GUI 托管按钮回调", "kind": "program", "run": "manual", "reason": "打开窗口并等待点击按钮或关闭窗口，需要桌面会话"},
+    {"path": "platform/draw_canvas.sa", "title": "高 DPI 绘制窗口与鼠标交互", "kind": "program", "run": "manual", "build_requires": "sdl3", "reason": "需要 SDL3 开发包及桌面会话；按 Esc 或关闭窗口退出"},
     {"path": "network/tls_client.sa", "title": "TLS 客户端", "kind": "program", "run": "manual", "reason": "连接外网 example.com:443，需要网络及目标平台 TLS 依赖"},
     {"path": "network/http_server.sa", "title": "同步 HTTP 服务端", "kind": "program", "run": "manual", "reason": "监听 127.0.0.1:8080 等待请求，访问 /quit 退出"},
     {"path": "async/basics.sa", "title": "Promise 启动与并发等待", "kind": "program", "run": "auto", "expect": ["60"]},

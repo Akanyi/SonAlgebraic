@@ -1,7 +1,8 @@
 """实体类型。"""
 from __future__ import annotations
 
-from ...analysis.typesys import is_error, is_string, is_sub_type, is_symbol
+from ...analysis.typesys import is_error, is_managed_resource, is_string, is_sub_type, is_symbol
+from ...analysis.resource_traits import handle_drop_function
 from ...core import ast
 from ...core.names import split_module_member
 from .base import CGenBase
@@ -13,6 +14,9 @@ class EntitiesMixin(CGenBase):
     def generate_entities(self) -> str:
         chunks: list[str] = []
         for entity in self.checked.program.entities:
+            if self.dynamic and self.module_name and entity.visibility == "PUBLIC":
+                # 动态库模式下本 TU 已 #include 模块自己的头文件，避免重复定义公开 typedef
+                continue
             chunks.append(self.source_comment(entity.line_no, 0))
             chunks.append("typedef struct {")
             for field in entity.fields:
@@ -26,7 +30,7 @@ class EntitiesMixin(CGenBase):
         return "\n".join(chunks).rstrip()
 
     def type_has_managed_resources(self, type_spec: ast.TypeSpec, inside_entity: bool = False) -> bool:
-        if is_string(type_spec) or is_symbol(type_spec) or is_error(type_spec) or is_sub_type(type_spec):
+        if is_managed_resource(type_spec) or is_string(type_spec) or is_symbol(type_spec) or is_error(type_spec) or is_sub_type(type_spec):
             return True
         if type_spec.name != "ENTITY":
             return False
@@ -43,7 +47,8 @@ class EntitiesMixin(CGenBase):
         if split:
             alias, member = split
             module = self.checked.external_modules.get(alias)
-            return module.entities.get(member.lower()) if module is not None else None
+            entity = module.entities.get(member.lower()) if module is not None else None
+            return entity if entity is not None and entity.visibility == "PUBLIC" else None
         return self.checked.entities.get(subtype.lower())
 
     def entity_init_lines(self, target: str, type_spec: ast.TypeSpec, indent: int) -> list[str]:
@@ -72,7 +77,9 @@ class EntitiesMixin(CGenBase):
         lines: list[str] = []
         for field in reversed(entity.fields):
             field_target = f"{target}.{field.name}"
-            if is_string(field.type_spec):
+            if is_managed_resource(field.type_spec):
+                lines.append(f"{pad}{handle_drop_function(field.type_spec)}({field_target});")
+            elif is_string(field.type_spec):
                 lines.append(f"{pad}free({field_target});")
             elif is_symbol(field.type_spec):
                 lines.append(f"{pad}sa_symbol_free({field_target});")

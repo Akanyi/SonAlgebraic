@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import subprocess
+import sys
 
 import pytest
 
-from conftest import build_temp, compile_user_c, expect_error, requires_gcc, requires_windows
+from conftest import build_temp, compile_user_c, expect_error, host_c_compiler, requires_gcc, requires_windows
 from sonalgebraic.analysis.semantics import check_program
 from sonalgebraic.backend.c_runtime import RUNTIME
 from sonalgebraic.backend.native import generate_native_llvm_ir
@@ -21,6 +23,8 @@ from sonalgebraic.core import ast
 from sonalgebraic.core.errors import SonCompileError
 from sonalgebraic.frontend.parser import parse_program
 from test_coroutines import _build_and_run
+
+HOST_CC = host_c_compiler()
 
 _FN = "SUB(x AS NUM AS LONG) AS NUM AS LONG"
 
@@ -209,7 +213,7 @@ _FFI_SOURCE = _main(
 def test_ffi_passes_function_refs_through_void_star() -> None:
     c_text = compile_user_c(_FFI_SOURCE)
     # 转换点只有一处：实参 (void*)，REF 实参 (void*)&，C 返回值擦回 SaSubFn
-    assert "cb_apply((void*)(((SaSubFn)sa_add1)), 10)" in c_text
+    assert "cb_apply((void*)(((SaSubFn)sa_add1)), 10LL)" in c_text
     assert "cb_set((void*)&(sa_fp))" in c_text
     assert "((SaSubFn)cb_get_triple())" in c_text
     assert "sa_fp = ((SaSubFn)cb_triple);" in c_text
@@ -251,9 +255,11 @@ def test_codegen_shapes() -> None:
         "550 PRINT h(2)"
     ))
     assert "SaSubFn sa_fp = NULL;" in c_text
-    assert "((long long (*)(long long))sa_sub_check(sa_fp, 530, \"main\"))(1)" in c_text
     assert "SaCallable* sa_h = sa_callable_new(sa_fp);" in c_text
-    assert "((long long (*)(long long))sa_callable_fn(sa_h, 550, \"main\"))(2)" in c_text
+    for getter, name, line, argument in (("sa_sub_check", "sa_fp", 530, 1), ("sa_callable_fn", "sa_h", 550, 2)):
+        pointer = re.search(rf'SaSubFn (\w+) = {getter}\({name}, {line}, "main"\);', c_text)
+        assert pointer is not None
+        assert f"((long long (*)(long long)){pointer[1]})({argument}LL)" in c_text[pointer.end():]
     assert "sa_callable_release(sa_h);" in c_text
 
 
@@ -412,7 +418,9 @@ def test_gui_run_returns_after_windows_close_and_releases_handlers() -> None:
         c_path = Path(temp) / "gui.c"
         c_path.write_text(c_text, encoding="utf-8")
         exe = Path(temp) / "gui.exe"
-        build = subprocess.run(["gcc", str(c_path), "-O2", "-std=c11", "-o", str(exe), "-lm", "-luser32", "-lgdi32"], text=True, capture_output=True)
+        assert HOST_CC is not None
+        math_args = [] if sys.platform == "win32" else ["-lm"]
+        build = subprocess.run([HOST_CC, str(c_path), "-O2", "-std=c11", "-o", str(exe), *math_args, "-luser32", "-lgdi32"], text=True, capture_output=True)
         assert build.returncode == 0, build.stderr[-3000:]
         run = subprocess.run([str(exe)], text=True, capture_output=True, timeout=60)
     assert run.returncode == 0, run.stderr
@@ -447,7 +455,8 @@ def test_gui_run_dispatches_queued_clicks_to_matching_button() -> None:
         source = Path(temp) / "probe.c"
         source.write_text("#define SA_ENABLE_GUI\n" + RUNTIME + _GUI_DISPATCH_MAIN, encoding="utf-8")
         exe = Path(temp) / "probe.exe"
-        build = subprocess.run(["gcc", "-O1", "-o", str(exe), str(source), "-luser32", "-lgdi32"], capture_output=True, text=True)
+        assert HOST_CC is not None
+        build = subprocess.run([HOST_CC, "-D_CRT_SECURE_NO_WARNINGS", "-O1", "-o", str(exe), str(source), "-luser32", "-lgdi32"], capture_output=True, text=True)
         assert build.returncode == 0, build.stderr[-3000:]
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
     # 没挂回调的 id 4 被跳过，id 5 派发一次；派发期间多持的那份计数已还回去
@@ -570,8 +579,9 @@ def test_gui_dispatch_cleanup_preserves_error_and_try_stack(
         source = Path(temp) / "probe.c"
         source.write_text(_LEAK_SHIM + defines + RUNTIME + _GUI_DISPATCH_CLEANUP_MAIN, encoding="utf-8")
         exe = Path(temp) / "probe.exe"
+        assert HOST_CC is not None
         build = subprocess.run(
-            ["gcc", opt, "-std=c11", "-o", str(exe), str(source), "-luser32", "-lgdi32"],
+            [HOST_CC, "-D_CRT_SECURE_NO_WARNINGS", opt, "-std=c11", "-o", str(exe), str(source), "-luser32", "-lgdi32"],
             capture_output=True, text=True,
         )
         assert build.returncode == 0, build.stderr[-3000:]

@@ -13,7 +13,7 @@ import pytest
 
 from conftest import requires_gcc
 from sonalgebraic.core.errors import SonCompileError
-from sonalgebraic.driver.compiler import build_exe
+from sonalgebraic.driver.compiler import build_exe, check_source
 from sonalgebraic.packaging.module_compiler import compile_project
 from sonalgebraic.packaging.slib import build_slib
 from sonalgebraic.packaging.spkg import extract_spkg, pack_spkg
@@ -69,6 +69,9 @@ def test_source_slib_packs_binary_dependency_and_links() -> None:
         main = _seed_nested_binary_dep(temp_dir)
         build_slib(temp_dir / "root.sa", temp_dir / "root.slib")
         (temp_dir / "root.sa").unlink()
+        (temp_dir / "leaf.slib").unlink()
+
+        check_source(main)
 
         with ZipFile(temp_dir / "root.slib") as archive:
             manifest = json.loads(archive.read("manifest.json"))
@@ -219,6 +222,19 @@ def test_corrupt_slib_reports_compile_error() -> None:
         _rewrite_slib(original, temp_dir / "mathlib.slib", lambda manifest, members: manifest.pop("units"))
         with pytest.raises(SonCompileError):
             compile_project(main, temp_dir / "out")
+
+
+def test_slib_module_name_override_keeps_the_explicit_source(tmp_path: Path) -> None:
+    original = tmp_path / "original.sa"
+    original.write_text(LEAF_SRC, encoding="utf-8")
+    (tmp_path / "renamed.sa").write_text(ROOT_SRC, encoding="utf-8")
+
+    slib = build_slib(original, tmp_path / "renamed.slib", module_name="RENAMED")
+
+    with ZipFile(slib) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["root_module"] == "RENAMED"
+        assert archive.read(manifest["units"][0]["source_entry"]).decode("utf-8").splitlines() == LEAF_SRC.splitlines()
 
 
 def test_slib_root_module_must_match_requested_module() -> None:

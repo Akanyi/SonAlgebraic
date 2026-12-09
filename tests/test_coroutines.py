@@ -17,7 +17,7 @@ import time
 
 import pytest
 
-from conftest import build_temp, compile_c, expect_error, requires_c_compiler
+from conftest import build_temp, compile_c, expect_error, requires_c_compiler, host_c_compiler
 from sonalgebraic.analysis.semantics import check_program
 from sonalgebraic.backend.native import generate_native_llvm_ir
 from sonalgebraic.core import ast
@@ -114,7 +114,9 @@ def _build_and_run(source: str, temp: str, stem: str, opt: str = "-O2", leak: bo
     net 场景（含 CONNECT_ASYNC 等）的 driver 编译由 build_exe 负责链 ws2_32，但这里要插 leak
     shim 就绕不开手动 gcc，得自己补上——否则 Windows 上 getaddrinfo/WSAPoll 全是未定义引用。
     """
-    gcc = shutil.which("gcc")
+    from conftest import host_c_compiler
+
+    gcc = host_c_compiler()
     assert gcc is not None
     c_text = compile_c(source)
     if leak:
@@ -123,7 +125,10 @@ def _build_and_run(source: str, temp: str, stem: str, opt: str = "-O2", leak: bo
     c_path = Path(temp) / f"{stem}.c"
     c_path.write_text(c_text, encoding="utf-8")
     exe = _exe_path(Path(temp), stem)
-    cmd = [gcc, str(c_path), opt, "-std=c11", "-o", str(exe), "-lm"]
+    # Windows 上不传 -lm（MSVC ABI 的 CRT 自带数学函数，clang/lld 会报错）
+    cmd = [gcc, f"-I{temp}", str(c_path), opt, "-std=c11", "-o", str(exe)]
+    if sys.platform != "win32":
+        cmd.append("-lm")
     if net and sys.platform == "win32":
         # 照 driver 的 builtin_link_libs：runtime_slicer 注入整个 NET 块（socket + WinHTTP），
         # 哪怕只用到 socket 也得把两个库都链上。TLS 是独立 feature 块，没用到就不牵扯 secur32。
@@ -789,8 +794,8 @@ def test_promise_call_starts_coroutine_and_awaits_variable() -> None:
     这两条合起来就是 join 式并发的地基：先 start 多个协程铺开，再逐个 AWAIT 收割。
     """
     c = compile_c(_JOIN_SOURCE)
-    assert "sa_work_start(10)" in c and "sa_work_start(20)" in c  # 两个协程各自启动
-    assert "f->base.awaited = f->sa_p1" in c                      # AWAIT 的是 promise 变量本身
+    assert "sa_work_start(10LL)" in c and "sa_work_start(20LL)" in c  # 两个协程各自启动
+    assert "f->base.awaited = f->sa_p1" in c                          # AWAIT 的是 promise 变量本身
     assert "f->base.awaited = f->sa_p2" in c
 
 
