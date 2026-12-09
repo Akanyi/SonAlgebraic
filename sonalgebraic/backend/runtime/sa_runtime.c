@@ -4813,18 +4813,18 @@ typedef struct {
     char* text;
 } SaDrawEvent;
 
-static SaDrawWindow sa_draw_windows[SA_DRAW_WINDOW_COUNT];
-static SaDrawTexture sa_draw_textures[SA_DRAW_TEXTURE_COUNT];
-static SaDrawEvent sa_draw_event;
-static int sa_draw_initialized;
-static char sa_draw_error[512];
+SaDrawWindow sa_draw_windows[SA_DRAW_WINDOW_COUNT];
+SaDrawTexture sa_draw_textures[SA_DRAW_TEXTURE_COUNT];
+SaDrawEvent sa_draw_event;
+int sa_draw_initialized;
+char sa_draw_error[512];
 
-static int sa_draw_fail(const char* message) {
+int sa_draw_fail(const char* message) {
     snprintf(sa_draw_error, sizeof(sa_draw_error), "%s", message);
     return 0;
 }
 
-static int sa_draw_status(int success) {
+int sa_draw_status(int success) {
     return success ? 1 : sa_draw_fail(SDL_GetError());
 }
 
@@ -4832,7 +4832,7 @@ char* sa_draw_last_error(void) {
     return sa_strdup(sa_draw_error);
 }
 
-static SaDrawWindow* sa_draw_get_window(SaHandle handle) {
+SaDrawWindow* sa_draw_get_window(SaHandle handle) {
     sa_draw_error[0] = '\0';
     size_t index;
     uint32_t generation;
@@ -4844,7 +4844,7 @@ static SaDrawWindow* sa_draw_get_window(SaHandle handle) {
     return NULL;
 }
 
-static SaDrawTexture* sa_draw_get_texture(SaHandle handle) {
+SaDrawTexture* sa_draw_get_texture(SaHandle handle) {
     sa_draw_error[0] = '\0';
     size_t index;
     uint32_t generation;
@@ -4856,13 +4856,13 @@ static SaDrawTexture* sa_draw_get_texture(SaHandle handle) {
     return NULL;
 }
 
-static void sa_draw_destroy_texture(SaDrawTexture* slot) {
+void sa_draw_destroy_texture(SaDrawTexture* slot) {
     SDL_DestroyTexture(slot->texture);
     slot->texture = NULL;
     slot->owner = NULL;
 }
 
-static void sa_draw_destroy_window(SaDrawWindow* slot) {
+void sa_draw_destroy_window(SaDrawWindow* slot) {
     for (size_t i = 0; i < SA_DRAW_TEXTURE_COUNT; ++i) {
         if (sa_draw_textures[i].owner == slot) sa_draw_destroy_texture(&sa_draw_textures[i]);
     }
@@ -4872,7 +4872,7 @@ static void sa_draw_destroy_window(SaDrawWindow* slot) {
     slot->window = NULL;
 }
 
-static void sa_draw_shutdown(void) {
+void sa_draw_shutdown(void) {
     for (size_t i = 0; i < SA_DRAW_WINDOW_COUNT; ++i) {
         if (sa_draw_windows[i].window) sa_draw_destroy_window(&sa_draw_windows[i]);
     }
@@ -4880,7 +4880,7 @@ static void sa_draw_shutdown(void) {
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
 
-static int sa_draw_positive_size(long long width, long long height) {
+int sa_draw_positive_size(long long width, long long height) {
     return width > 0 && width <= INT_MAX && height > 0 && height <= INT_MAX;
 }
 
@@ -4964,7 +4964,7 @@ int sa_draw_set_vsync(SaHandle window, int enabled) {
     return slot && sa_draw_status(SDL_SetRenderVSync(slot->renderer, enabled != 0));
 }
 
-static long long sa_draw_output_dimension(SaHandle window, int horizontal) {
+long long sa_draw_output_dimension(SaHandle window, int horizontal) {
     SaDrawWindow* slot = sa_draw_get_window(window);
     if (!slot) return -1;
     int width, height;
@@ -4975,7 +4975,7 @@ static long long sa_draw_output_dimension(SaHandle window, int horizontal) {
 long long sa_draw_output_width(SaHandle window) { return sa_draw_output_dimension(window, 1); }
 long long sa_draw_output_height(SaHandle window) { return sa_draw_output_dimension(window, 0); }
 
-static uint32_t sa_draw_channel(long long value) {
+uint32_t sa_draw_channel(long long value) {
     return value < 0 ? 0 : value > 255 ? 255 : (uint32_t)value;
 }
 
@@ -4984,25 +4984,25 @@ long long sa_draw_rgba(long long red, long long green, long long blue, long long
          | (sa_draw_channel(blue) << 8) | sa_draw_channel(alpha);
 }
 
-static int sa_draw_color(SDL_Renderer* renderer, long long color) {
+int sa_draw_color(SDL_Renderer* renderer, long long color) {
     uint32_t rgba = (uint32_t)color;
     return sa_draw_status(SDL_SetRenderDrawColor(renderer, (Uint8)(rgba >> 24), (Uint8)(rgba >> 16),
                                                 (Uint8)(rgba >> 8), (Uint8)rgba));
 }
 
-static SDL_FColor sa_draw_vertex_color(long long color) {
+SDL_FColor sa_draw_vertex_color(long long color) {
     uint32_t rgba = (uint32_t)color;
     return (SDL_FColor){(Uint8)(rgba >> 24) / 255.0f, (Uint8)(rgba >> 16) / 255.0f,
                         (Uint8)(rgba >> 8) / 255.0f, (Uint8)rgba / 255.0f};
 }
 
-static int sa_draw_point_valid(double x, double y) {
+int sa_draw_point_valid(double x, double y) {
     /* Leave room for integer raster arithmetic and for rounding to float. */
     const double limit = INT_MAX / 2;
     return x >= -limit && x <= limit && y >= -limit && y <= limit;
 }
 
-static int sa_draw_rectangle(SDL_FRect* rect, double x, double y, double width, double height) {
+int sa_draw_rectangle(SDL_FRect* rect, double x, double y, double width, double height) {
     if (!(width >= FLT_MIN && height >= FLT_MIN)
             || !sa_draw_point_valid(x, y) || !sa_draw_point_valid(x + width, y + height)) {
         return sa_draw_fail("invalid drawing rectangle");
@@ -5029,7 +5029,7 @@ int sa_draw_line(SaHandle window, double x1, double y1, double x2, double y2, lo
         && sa_draw_status(SDL_RenderLine(slot->renderer, (float)x1, (float)y1, (float)x2, (float)y2));
 }
 
-static int sa_draw_rectangle_shape(SaHandle window, double x, double y, double width, double height, long long color, int fill) {
+int sa_draw_rectangle_shape(SaHandle window, double x, double y, double width, double height, long long color, int fill) {
     SaDrawWindow* slot = sa_draw_get_window(window);
     SDL_FRect rect;
     if (!slot || !sa_draw_rectangle(&rect, x, y, width, height) || !sa_draw_color(slot->renderer, color)) return 0;
@@ -5129,7 +5129,7 @@ long long sa_draw_texture_height(SaHandle texture) {
     return slot ? slot->height : -1;
 }
 
-static int sa_draw_blit_texture(SaHandle window, SaHandle texture, const double* source,
+int sa_draw_blit_texture(SaHandle window, SaHandle texture, const double* source,
                                double x, double y, double width, double height, double angle) {
     SaDrawWindow* target = sa_draw_get_window(window);
     if (!target) return 0;
@@ -5172,7 +5172,7 @@ enum {
     SA_DRAW_EVENT_TEXT_INPUT = 11,
 };
 
-static SaDrawWindow* sa_draw_find_window(SDL_WindowID id) {
+SaDrawWindow* sa_draw_find_window(SDL_WindowID id) {
     for (size_t i = 0; i < SA_DRAW_WINDOW_COUNT; ++i) {
         SaDrawWindow* slot = &sa_draw_windows[i];
         if (slot->window && slot->id == id) return slot;
@@ -5180,7 +5180,7 @@ static SaDrawWindow* sa_draw_find_window(SDL_WindowID id) {
     return NULL;
 }
 
-static int sa_draw_translate_event(const SDL_Event* event) {
+int sa_draw_translate_event(const SDL_Event* event) {
     SaDrawEvent data = {0};
     int type;
     switch (event->type) {
