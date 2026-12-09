@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 from ...analysis.semantics import CheckedProgram, Symbol
 from ...analysis.resource_traits import handle_drop_function
-from ...analysis.typesys import c_type, callable_symbol_type, is_cptr, is_error, is_handle, is_managed_resource, is_numeric, is_promise, is_ptr, is_string, is_sub_ptr, is_sub_type, is_symbol, runtime_features_for_program, sub_signature, type_of
+from ...analysis.typesys import c_type, callable_symbol_type, classify_number_literal, is_cptr, is_error, is_handle, is_managed_resource, is_numeric, is_promise, is_ptr, is_string, is_sub_ptr, is_sub_type, is_symbol, runtime_features_for_program, sub_signature, type_of
 from ...core import ast
 from ...core.errors import SonCompileError
 from ...core.names import entity_c_name, c_ident as make_c_ident, module_symbol_prefix, split_module_member
@@ -62,6 +62,7 @@ class CGenBase:
     sub_gosub_stack: list[bool] = field(default_factory=list)
     sub_gosub_lines_stack: list[list[int]] = field(default_factory=list)
     sub_has_goto_stack: list[bool] = field(default_factory=list)
+    referenced_value_ops: dict[str, ast.TypeSpec] = field(default_factory=dict, init=False)
     # 当 SUB 含 GOSUB 或 GOTO 时，CATCH 的 SaError 变量必须提升到函数作用域：
     # GOSUB 的 RETURN 会 goto 回到 CATCH 块内的返回标签；GOTO 则可能从 CATCH 块内部直接
     # 跳出，跳过块尾的 sa_error_clear。两种情况下若 SaError 是块内自动变量，跳转后对其
@@ -203,6 +204,9 @@ class CGenBase:
                 # callable 是引用计数对象，按值传入只需多持一份计数，不必像 STRING 那样深拷贝
                 lines.append(f"{'    ' * indent}{name} = sa_callable_retain({name});")
                 self.register_local_resource(name, param.type_spec)
+            elif is_promise(param.type_spec):
+                # PROMISE 按值传参即移交所有权给被调方；登记到本帧局部资源，未消费或未 RETURN 时释放
+                self.register_local_resource(name, param.type_spec)
         return lines
 
     def next_temp(self) -> str:
@@ -218,6 +222,8 @@ class CGenBase:
         ctype = self.c_type(param.type_spec)
         if param.by_ref:
             return f"{ctype}* {self.c_ident(param.name)}"
+        if param.type_spec.array_size is not None:
+            return f"const {ctype} {self.c_ident(param.name)}[{param.type_spec.array_size}]"
         return f"{ctype} {self.c_ident(param.name)}"
 
     def call_args_with_prelude(self, name: str, args: list[ast.Expr], params: list[ast.Param] | None = None) -> tuple[list[str], list[str], list[str]]:
@@ -233,14 +239,32 @@ class CGenBase:
                     raise SonCompileError(f"REF 参数 {param.name} 必须传入变量", arg.line_no)
                 values.append(f"&({self.c_value(arg.name)})")
                 continue
-            prelude, value, cleanup = self.expr_with_prelude(arg)
+            prelude, value, cleanup = self.expr_with_prelude(arg, param.type_spec)
             prelude_all.extend(prelude)
+            if is_promise(param.type_spec):
+                self.adopt_temp_cleanup(value, param.type_spec, cleanup)
+                if isinstance(arg, ast.VarRef) and self.is_owned_var(arg.name):
+                    temp = self.next_temp()
+                    prelude_all.append(f"SaHandle {temp} = {value};")
+                    prelude_all.extend(self.moved_source_reset_lines(self.c_value(arg.name), param.type_spec, 0))
+                    value = temp
+                else:
+                    temp = self.next_temp()
+                    prelude_all.append(f"SaHandle {temp} = {'0' if isinstance(arg, ast.NullLiteral) else value};")
+                    value = temp
+                for line in self.local_resource_cleanup_lines([(value, param.type_spec)], 0):
+                    cleanup_all.append(line)
             cleanup_all.extend(cleanup)
             if is_handle(param.type_spec) and isinstance(arg, ast.NullLiteral):
                 value = "0"
             values.append(value)
         self.cleanup_stack.pop()
         return prelude_all, values, cleanup_all
+
+    def adopt_promise_call_args(self, params: list[ast.Param], values: list[str], cleanup: list[str]) -> None:
+        for param, value in zip(params, values):
+            if not param.by_ref and is_promise(param.type_spec):
+                self.adopt_temp_cleanup(value, param.type_spec, cleanup)
 
     def callable_var_type(self, name: str) -> ast.TypeSpec | None:
         """name 是 callable / 函数引用变量时返回其类型。具名 SUB 和 C 函数优先，与语义层的解析顺序一致。"""
@@ -262,10 +286,13 @@ class CGenBase:
         if callee_type is None:
             return None
         signature = sub_signature(callee_type)
-        prelude, values, cleanup = self.call_args_with_prelude(name, args, list(signature.params or ()))
+        call_params = list(signature.params or ())
+        prelude, values, cleanup = self.call_args_with_prelude(name, args, call_params)
         getter = "sa_callable_fn" if is_sub_type(callee_type) else "sa_sub_check"
-        fn = f"{getter}({self.c_value(name)}, {line_no}, \"{self.current_sub_name()}\")"
-        call = f"(({self.sub_fn_cast(signature)}){fn})({', '.join(values)})"
+        fn_ptr = self.next_temp()
+        prelude.append(f"SaSubFn {fn_ptr} = {getter}({self.c_value(name)}, {line_no}, \"{self.current_sub_name()}\");")
+        self.adopt_promise_call_args(call_params, values, cleanup)
+        call = f"(({self.sub_fn_cast(signature)}){fn_ptr})({', '.join(values)})"
         return prelude, call, cleanup, signature.inner or ast.TypeSpec("VOID")
 
     def resolve_called_sub(self, name: str) -> ast.Subroutine:
@@ -346,7 +373,8 @@ class CGenBase:
             return None
         alias, member = split
         module = self.checked.external_modules.get(alias)
-        if module and member.lower() in module.consts:
+        const = module.consts.get(member.lower()) if module else None
+        if module and const is not None and const.visibility == "PUBLIC":
             return f"{module_symbol_prefix(module.module)}_const_{member.lower()}"
         return None
 
@@ -433,7 +461,7 @@ class CGenBase:
         return self.c_ident(decl.name)
 
     def is_exported_const(self, decl: ast.Declaration) -> bool:
-        return bool(self.module_name and not decl.mutable)
+        return bool(self.module_name and not decl.mutable and decl.visibility == "PUBLIC")
 
     def sub_c_name(self, name: str) -> str:
         if self.module_name and self.is_public_sub_name(name):
@@ -503,7 +531,7 @@ class CGenBase:
     def runtime_features(self) -> set[str]:
         return runtime_features_for_program(self.checked.program, self.checked.uses)
 
-    def runtime_feature_defines(self) -> list[str]:
+    def runtime_feature_defines(self, features: set[str]) -> list[str]:
         macros = {
             "net": "#define SA_ENABLE_NET",
             "tls": "#define SA_ENABLE_TLS",
@@ -514,13 +542,10 @@ class CGenBase:
             "map": "#define SA_ENABLE_MAP",
             "container": "#define SA_ENABLE_CONTAINER",
             "gui": "#define SA_ENABLE_GUI",
+            "draw": "#define SA_ENABLE_DRAW",
             "async": "#define SA_ENABLE_ASYNC",
         }
-        return [macros[feature] for feature in sorted(self.runtime_features()) if feature in macros]
-
-    def runtime_feature_prefix(self) -> str:
-        defines = self.runtime_feature_defines()
-        return "" if not defines else "\n".join(defines) + "\n"
+        return [macros[feature] for feature in sorted(features) if feature in macros]
 
     def source_comment(self, line_no: int, indent: int) -> str:
         source = self.source_lines.get(line_no)
@@ -544,8 +569,16 @@ def c_string(value: str) -> str:
 
 
 def c_number(value: str) -> str:
-    """SA 数字字面量转 C：去掉下划线分隔符。C11 原生支持十六进制和科学计数法。"""
-    return value.replace("_", "")
+    raw = value.replace("_", "")
+    if classify_number_literal(raw).subtype != "LONG":
+        return raw
+    if raw.lower().startswith("0x"):
+        return f"((long long){raw}ULL)"
+    # SA 的十进制前导零不表示八进制，LONG 运算也不能先用 C 的 int 算完再转换。
+    raw = raw.lstrip("0") or "0"
+    if len(raw) > 19 or (len(raw) == 19 and raw > "9223372036854775807"):
+        return f"((long long){raw}ULL)"
+    return f"{raw}LL"
 
 
 def c_comment_text(value: str) -> str:

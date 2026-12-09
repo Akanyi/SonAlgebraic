@@ -9,13 +9,12 @@ runtime 预置了标量、裸句柄、指针和嵌套容器那几张（元素的
 1. **copy 的目标是只写的生料字节**。`sa_vec_insert` 给的是 memmove 腾出来的位置，
    `sa_vec_set` 给的是 malloc 暂存区，两者都没有可读的旧值。所以不能用 `sa_set_string`
    `sa_set_error` 这类赋值助手——它们会先 free 目标的旧内容，那是读未初始化内存。
-2. **ops 表是 `static const`，必须定义在使用之前**。const 对象没法先声明后定义，
-   所以元素类型要提前一次收全（`managed_container_elements`），不能边发射边登记。
+2. **ops 表定义在使用之前**。先降低表达式以登记推导出的元素类型，再把表放在最终 C 文本前面。
 """
 from __future__ import annotations
 
 from ...analysis.resource_traits import handle_drop_value_function, preset_value_ops
-from ...analysis.typesys import c_type, describe_type, is_managed_handle, managed_container_elements
+from ...analysis.typesys import c_type, describe_type, is_managed_handle
 from ...core import ast
 from ...core.errors import SonCompileError
 from ...core.names import value_ops_c_name
@@ -27,21 +26,22 @@ class ValueOpsMixin(CGenBase):
 
     def generate_value_ops(self) -> str:
         chunks: list[str] = []
-        for element in managed_container_elements(self.checked.program):
-            if preset_value_ops(element) is not None:
-                continue
-            chunks.extend(self.value_ops_definition(element))
+        for name, element in sorted(self.referenced_value_ops.items()):
+            chunks.extend(self.value_ops_definition(name, element))
             chunks.append("")
         return "\n".join(chunks).rstrip()
 
     def value_ops_ref(self, element: ast.TypeSpec) -> str:
         """构造容器时传给 runtime 的那张表，取地址形式。"""
         preset = preset_value_ops(element)
-        name = preset if preset is not None else value_ops_c_name(describe_type(element))
-        return f"&{name}"
+        if preset is not None:
+            return f"&{preset}"
+        name = describe_type(element)
+        self.referenced_value_ops[name] = element
+        return f"&{value_ops_c_name(name)}"
 
-    def value_ops_definition(self, element: ast.TypeSpec) -> list[str]:
-        name = value_ops_c_name(describe_type(element))
+    def value_ops_definition(self, type_name: str, element: ast.TypeSpec) -> list[str]:
+        name = value_ops_c_name(type_name)
         ctype = c_type(element)
         # 指针类元素的 copy/drop 只有两行，差别仅在克隆和释放用哪个函数；拉一张小表
         # 比写四份结构相同的分支清楚。SYMBOL 和 SaCallable* 本身就是指针类型。
@@ -53,7 +53,7 @@ class ValueOpsMixin(CGenBase):
         if pointer_like is not None:
             clone, release = pointer_like
             return [
-                f"/* 容器元素 {describe_type(element)} */",
+                f"/* 容器元素 {type_name} */",
                 f"static void {name}_copy(void* target, const void* source) {{",
                 # const 修饰的是源槽位本身，不是指针指向的内容：`{ctype} const*` 而不是
                 # `const {ctype}*`——后者对 char* 会展开成 const char**，等于悄悄丢掉源的 const。
@@ -69,7 +69,7 @@ class ValueOpsMixin(CGenBase):
             ]
         if element.name == "ERROR":
             return [
-                f"/* 容器元素 {describe_type(element)} */",
+                f"/* 容器元素 {type_name} */",
                 f"static void {name}_copy(void* target, const void* source) {{",
                 "    SaError* out = (SaError*)target;",
                 "    const SaError* in = (const SaError*)source;",
@@ -88,8 +88,8 @@ class ValueOpsMixin(CGenBase):
             # 要的那个，而独占资源没有 copy——复制一个句柄等于两个持有者，析构会关两遍。
             # copyable = 0 让容器自己挡掉 PUSH/GET 这些复制接口，只放行 _MOVE 形态。
             return [
-                f"/* 容器元素 {describe_type(element)}：独占，只能移动 */",
+                f"/* 容器元素 {type_name}：独占，只能移动 */",
                 f"static const SaValueOps {name} = "
                 f"{{ sizeof(SaHandle), 0, NULL, {handle_drop_value_function(element)} }};",
             ]
-        raise SonCompileError(f"托管容器元素 {describe_type(element)} 的 ops 胶水还没接入", 0)
+        raise SonCompileError(f"托管容器元素 {type_name} 的 ops 胶水还没接入", 0)

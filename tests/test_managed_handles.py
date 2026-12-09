@@ -171,6 +171,8 @@ def test_managed_file_decl_alone_requests_file_runtime() -> None:
 _CURSOR_CALLS = {
     "READ": 'F.READ(view, 1)',
     "WRITE": 'F.WRITE(view, "x")',
+    "READ_BUFFER": "F.READ_BUFFER(view, NULL, 0, 1)",
+    "WRITE_BUFFER": "F.WRITE_BUFFER(view, NULL, 0, 1)",
     "SEEK": 'F.SEEK(view, 0, "SET")',
     # SIZE 临时 seek 到文件尾再恢复，借用者调它就动到了所有者的位置
     "SIZE": "F.SIZE(view)",
@@ -183,6 +185,20 @@ def test_file_cursor_operations_require_mutable_owner(member: str) -> None:
     with pytest.raises(SonCompileError, match="借用来的变量是只读的"):
         check_program(parse_program(_in_main(
             f"DIM owner AS FILE\nDIM view AS FILE\nview f= owner\nPRINT {_CURSOR_CALLS[member]}"
+        )))
+
+
+def test_file_buffer_operations_respect_buffer_borrows() -> None:
+    declarations = """DIM file AS FILE
+    DIM owner AS MANAGED HANDLE AS BUFFER
+    DIM view AS MANAGED HANDLE AS BUFFER
+    view f= owner"""
+    check_program(parse_program(_in_main(
+        declarations + "\nPRINT F.WRITE_BUFFER(file, view, 0, 1)"
+    )))
+    with pytest.raises(SonCompileError, match="借用来的变量是只读的"):
+        check_program(parse_program(_in_main(
+            declarations + "\nPRINT F.READ_BUFFER(file, view, 0, 1)"
         )))
 
 

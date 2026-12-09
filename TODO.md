@@ -12,8 +12,8 @@
 ## P1: 包系统与模块生态
 
 - [x] 给 `.slib` 加完整性校验：导出签名来自包内源码重新解析，链接的却是包里的二进制，两者不一致时无人发现。
-- [ ] 实现 `.spkg` 二进制 artifact 选择逻辑：target 命中优先二进制，否则 fallback 源码。
-- [ ] 支持 `.spkg` 依赖递归 bundle 和版本冲突诊断。
+- [x] 实现 `.spkg` 二进制 artifact 选择逻辑：target 命中优先二进制，否则 fallback 源码。
+- [x] 支持 `.spkg` 依赖递归 bundle 和版本冲突诊断。
 - [x] 完整实现模块级 `PUBLIC` / `PRIVATE` 可见性，覆盖 `SUB`、`CONST`、`ENTITY`。
 
 ## P1: 语言能力（native 异步剩余边界）
@@ -23,11 +23,11 @@
 ### 所有权与前端前置项
 
 - [x] **NA-02**：打通 ERROR 按值实参的前端与资源语义——替换 `test_native_coroutines.py` 里的 IR 桥接，用真实 SA 调用验证消息独立、元数据保留。
-- [ ] **NA-01 收尾**：别名消费、覆盖未完成任务、跨块持有的受检行为；作为集合内 Promise（NA-05）与实体字段（NA-06）的所有权基础。
+- [x] **NA-01 收尾**：别名消费、覆盖未完成任务、跨块持有的受检行为；作为集合内 Promise（NA-05）与实体字段（NA-06）的所有权基础。
 
 ### 数组与 ENTITY 帧资源
 
-- [ ] **NA-03**：异步定长值类型数组按值参数（复制进堆帧，先覆盖 NUM/BOOL/HANDLE）。
+- [x] **NA-03**：异步定长值类型数组按值参数（复制进堆帧，先覆盖 NUM/BOOL/HANDLE）。
 - [ ] **NA-04**：托管数组参数及 ENTITY 内托管数组字段（依赖 NA-03）。
 - [ ] **NA-05**：PROMISE 数组的逐元素所有权（依赖 NA-01）。
 - [ ] **NA-06**：ENTITY 内 PROMISE 字段（依赖 NA-01/NA-05）。
@@ -57,13 +57,13 @@
 
 ## P1: 本机测试失败清障（2026-11 全量 pytest 基线）
 
-1102 通过 / 31 失败，失败全部源于本机环境而非代码：
+已全部清障复验通过（跳过 Cygwin gcc 改走原生工具链后，TLS Schannel、GUI、FFI 探针、网络与信号宏测试全部通过）：
 
-- [ ] TLS 编不过：本机无 OpenSSL 开发头（`openssl/ssl.h`），涉及 5 个用例——装 OpenSSL 后复验或标记 skip。
-- [ ] GUI/FFI 探针编不过：`tests/test_fix_cli.py` 自建头（`signal_aliases.h`、`cb.h`）丢失或路径漂移。
-- [ ] GUI 事件用例失败：`sa_gui_widgets` / `sa_gui_push_event` 未导出进探针 TU（疑似 runtime 切片回归）。
-- [ ] 网络 e2e 失败：本机 `gcc` 解析到 cygwin gcc，socket 行为与 Win32 预期不符（connect 失败/超时）；换成 zig/clang 工具链复验。
-- [ ] `test_names.py` 信号宏用例：`signal_aliases.h` 缺失同上。
+- [x] TLS 编不过：Windows 目标走 Schannel（跳过误命中的 Cygwin gcc 后 C/native 均正常链接通过）。
+- [x] GUI/FFI 探针编不过：`tests/test_fix_cli.py` 复验全部通过。
+- [x] GUI 事件用例失败：`tests/test_gui.py` 复验全部通过。
+- [x] 网络 e2e 失败：跳过 Cygwin gcc 后 `tests/test_net_backend.py` 复验通过。
+- [x] `test_names.py` 信号宏用例：复验全部通过。
 
 ## P2: CLI 与开发体验
 
@@ -77,7 +77,7 @@
 - [ ] 增加负例测试集：重复符号、循环依赖、REF 非左值、ENTITY 字段错用（部分已在 `test_regressions.py`）。
 - [ ] 建立 Windows / Linux / macOS / Zig 的 CI 矩阵（与 NA-14 合流）。
 - [ ] 明确 MSVC 支持状态；`GOSUB` 已移除非标准扩展，但整体工具链仍需验证。
-- [ ] native 后端补齐 `NUM AS FLOAT`：需要真 `float` 类型（含 ENTITY 字段布局和 FFI 调用约定），当前明确报错。
+- [x] native 后端补齐 `NUM AS FLOAT`：真 32 位 `float` 类型（含 ENTITY 字段布局和 FFI 调用约定）已落地。
 
 ## P2: 设计决策待定（来自 design-next-stage.md）
 

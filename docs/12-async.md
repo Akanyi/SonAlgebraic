@@ -44,13 +44,13 @@ SonAlgebraic 用 `ASYNC SUB`、`PROMISE OF T`、`AWAIT` 和 `SYNC` 表达异步�
 
 ### 类型与位置限制
 
-- 异步结果只支持非数组 `NUM`、`BOOL`、`STRING`、带 kind 的 `HANDLE` 和 `VOID`。`NUM` 仍按普通语法指定数值子类型，例如 `NUM AS LONG`。
-- `ASYNC SUB` 返回 `SYMBOL`、`ERROR`、`ENTITY`、`CPTR`、`PTR`、`SUB`、嵌套 `PROMISE` 等类型，会在 `check` 语义检查阶段报错。`PROMISE OF T` 的 `T` 有相同限制。
-- 这些是**结果限制**，不是参数白名单。`SYMBOL`、`ERROR` 等按值参数不因此被拒绝；异步参数不能用 `AS REF`。合法 `PROMISE OF T` 参数以及普通同步 `SUB` 返回 `PROMISE OF T` 仍可声明，但须遵守下文的单消费者使用约定。
+- `ASYNC SUB` 的返回类型和 `PROMISE OF T` 的 `T` 只支持非数组 `NUM`、`BOOL`、`STRING`、裸 `HANDLE AS Kind`、`MANAGED HANDLE AS Kind` 和 `VOID`。`NUM` 仍须指定子类型，例如 `NUM AS LONG`。
+- `SYMBOL`、`ERROR`、`ENTITY`、指针、callable、`LIST OF T` / `MAP OF T` 和嵌套 `PROMISE` 不能作为异步结果。
+- 参数可以按值快照 `SYMBOL`、`ERROR`、可复制的 `ENTITY` 或定长值类型数组。异步参数不能用 `AS REF`，也不能按值传入托管句柄、托管容器或含此类独占字段的实体。传入 `PROMISE OF T`（`T` 为托管句柄时不能按值传参）或由同步 `SUB` 返回 Promise，须遵守下文的单消费者规则。
 - `AWAIT` 只能出现在 `ASYNC SUB` 中，当前不能放进 `TRY/CATCH` 结构。`SYNC` 可用于普通子程序，异步子程序内部优先使用 `AWAIT`。
 - `AWAIT` / `SYNC` 是语句级取值形式，不能藏在 `1 + AWAIT work()` 这样的表达式中；先把结果赋给变量，再参与运算。
 - 独立 `CALL work()` 不能启动用户异步子程序，`TRY CALL work()` 也不能直接指向异步子程序。必须取得 Promise，或使用 `AWAIT` / `SYNC`。
-- 异步子程序不能取普通函数引用，也暂不支持在内部使用 `NEW SUB`。
+- 异步子程序不能取普通函数引用，内部暂不支持 `NEW SUB` 或 `CALLRET`。
 
 无结果任务仍产生 `PROMISE OF VOID`，用独立的 `AWAIT` / `SYNC` 等待：
 
@@ -70,7 +70,7 @@ SonAlgebraic 用 `ASYNC SUB`、`PROMISE OF T`、`AWAIT` 和 `SYNC` 表达异步�
 130 END
 ```
 
-独立取值语句也可等待有结果任务并丢弃结果，但资源句柄结果应接住并显式关闭，不能把“忽略值”当成“关闭资源”。
+独立取值语句也可等待有结果的任务并丢弃结果。字符串和托管句柄结果会自动释放；裸句柄结果要接住并调用对应的关闭函数。
 
 ## 12.2 先并发启动，再按顺序等待
 
@@ -113,37 +113,48 @@ SonAlgebraic 用 `ASYNC SUB`、`PROMISE OF T`、`AWAIT` 和 `SYNC` 表达异步�
 | `N.RECV_ASYNC(stream, max_bytes)` | `STRING` |
 | `N.SEND_ASYNC(stream, text)` | `NUM AS LONG`，发送字节数 |
 
-下面是完整客户端。运行前需在本机 `9000` 端口准备一个 TCP 回显服务；没有服务时连接会失败。
+下面的客户端连接本机 `9000` 端口的 TCP 回显服务。主程序持有 stream；收发由异步子程序完成，主程序在同步边界处理失败后关闭 stream。
 
 ```basic
 10 USE SYS.NET AS N
-20 ASYNC SUB fetch() AS STRING
-30 DIM stream AS HANDLE AS NET_STREAM AS VAR
-40 DIM sent AS NUM AS LONG AS VAR
-50 DIM reply AS STRING AS VAR
-60 DIM closed AS BOOL AS VAR
-70 stream = AWAIT N.CONNECT_ASYNC("127.0.0.1", 9000)
-80 sent = AWAIT N.SEND_ASYNC(stream, "ping")
-90 reply = AWAIT N.RECV_ASYNC(stream, 1024)
-100 closed = N.STREAM_CLOSE(stream)
-110 RETURN reply
-120 .ENDSUB
-130 SUB main AS PUBLIC AS VOID
-140 DIM reply AS STRING AS VAR
-150 reply = SYNC fetch()
-160 PRINT reply
-170 .ENDSUB
-180 CALL main
-190 END
+20 ASYNC SUB exchange(stream AS HANDLE AS NET_STREAM) AS STRING
+30 DIM sent AS NUM AS LONG AS VAR
+40 DIM reply AS STRING AS VAR
+50 sent = AWAIT N.SEND_ASYNC(stream, "ping")
+60 reply = AWAIT N.RECV_ASYNC(stream, 1024)
+70 RETURN reply
+80 .ENDSUB
+90 SUB print_reply(stream AS HANDLE AS NET_STREAM) AS VOID
+100 DIM reply AS STRING AS VAR
+110 reply = SYNC exchange(stream)
+120 PRINT reply
+130 .ENDSUB
+140 SUB main AS PUBLIC AS VOID
+150 DIM stream AS HANDLE AS NET_STREAM AS VAR
+160 stream = SYNC N.CONNECT_ASYNC("127.0.0.1", 9000)
+170 IF stream = NULL THEN
+180 PRINT N.LAST_ERROR()
+190 RETURN
+200 .ENDIF
+210 DIM trap AS ERROR AS VAR
+220 TRY CALL print_reply(stream) TRACEBACK ERROR AS trap
+230 CATCH ERR_ASYNC AS caught
+240 PRINT caught
+250 .ENDTRY
+260 IF NOT N.STREAM_CLOSE(stream) THEN
+270 PRINT N.LAST_ERROR()
+280 .ENDIF
+290 .ENDSUB
+300 CALL main
+310 END
 ```
 
 网络边界需要明确：
 
 - TCP 是字节流。一次 `RECV_ASYNC` 最多接收指定字节数，不保证收到完整应用消息；空串可表示对端正常关闭。正式协议需要自己处理消息边界和多次读取。
 - `SEND_ASYNC` 会推进发送直到本次字符串发完或出错，返回发送字节数；它不保证对端应用已经处理数据。
-- `CONNECT_ASYNC` 会在创建时发起连接，主机名解析仍可能同步阻塞；不能把整个调用理解为绝不阻塞。
-- 本例仅展示成功路径的显式关闭。若连接后收发失败，需在同步错误处理边界保留并关闭已取得的句柄，不能依赖 Promise 清理代替 `STREAM_CLOSE`。
-- 服务端先用 `TCP_LISTEN` 取得 listener，再 `AWAIT N.ACCEPT_ASYNC(listener)`；listener 用 `TCP_LISTENER_CLOSE` 显式关闭。待完成操作仍使用原有 stream/listener，不要提前关闭它们。
+- `CONNECT_ASYNC` 会在创建时发起连接，主机名解析仍可能同步阻塞。连接失败会由 `SYNC` 抛出；连接成功但无法分配 stream 时，取值返回 `NULL`。上例的 `TRY CALL` 捕获的是已取得 stream 后的收发错误。
+- 服务端先用 `TCP_LISTEN` 取得 listener，再 `AWAIT N.ACCEPT_ASYNC(listener)`。`ACCEPT_ASYNC`、`RECV_ASYNC`、`SEND_ASYNC` 只接收裸句柄，操作完成或取消前须保持它们有效。待收发的 stream 应来自普通 TCP 连接；TLS 使用同步 `STREAM_SEND` / `STREAM_RECV`。stream 和 listener 分别用 `STREAM_CLOSE` 和 `TCP_LISTENER_CLOSE` 关闭。
 
 ## 12.4 错误处理：在同步边界捕获
 
@@ -173,11 +184,14 @@ SonAlgebraic 用 `ASYNC SUB`、`PROMISE OF T`、`AWAIT` 和 `SYNC` 表达异步�
 
 ## 12.5 单次消费、丢弃和取消
 
-Promise 按**单消费者**使用：一个任务的结果只交给一个接收者。成功 `AWAIT` / `SYNC` 后，该结果已被取走并释放 Promise；不要再次等待同一个任务，也不要让多个协程同时等待同一个 Promise。
+Promise 遵守**单消费者所有权**：一个任务同一时刻只有一个拥有者，结果只交给一个接收者。
 
-这目前是使用约定和运行时边界，**不是完整的静态线性类型检查**。普通 `q = p` 仍能通过语义检查，后端会复制句柄，不会自动清空 `p` 或建立共享所有权。一个别名消费或清理后，另一个就可能失效。覆盖尚未消费的 `p` 也不会先释放旧任务，因此不能用重新赋值来表达取消。请保持一个 Promise 一个持有者，消费后再复用变量。
+- 普通赋值只能接管新建任务（如 `p = CALL work()`）或消费结果，不能写 `q = p` 复制已有 Promise 变量；编译期会直接拒绝别名复制。
+- 显式移动 `q m= p` 会将任务所有权交给 `q` 并使 `p` 进入已移动状态；只读借用 `q f= p` 在块内存活期间冻结 `p`，且借用变量本身不能被 `AWAIT` / `SYNC`、按值传参或 `RETURN`。
+- `AWAIT p`、`SYNC p`、把 `p` 按值传给子程序或 `RETURN p`，都会消费或移交 `p` 的所有权；重新初始化前不能再次使用它。不能直接消费全局或 `AS REF` 的 Promise，也不能在循环体内消费循环外声明的 Promise。若只有部分分支消费了 `p`，汇合后同样视为已移走。
+- 消费后可以重新写 `p = CALL work()` 复用变量；覆盖尚未消费的 `p` 会先释放并取消旧任务，再接管新任务。
 
-局部 Promise 随资源清理而释放：子程序返回或协程终结时会释放仍持有的任务，native 也在声明所在块的正常出口清理它。应在拥有者离开作用域前显式等待需要完成的任务。释放未完成的任务会取消它并清理帧；若它正在等待子任务，会解除等待关系并级联释放子 Promise。已完成但未消费的字符串等 Promise 自有存储会被回收。
+局部 Promise 随声明所在作用域清理而释放：C 和 native 后端都会在块正常退出、子程序返回或协程终结时释放仍持有的任务；按值接收 Promise 参数的子程序若未消费也未转出该参数，返回时同样会释放它。应在拥有者离开作用域前显式等待需要完成的任务。释放未完成的任务会取消它并清理帧；若它正在等待子任务，会解除等待关系并级联释放子 Promise。
 
 ```basic
 10 ASYNC SUB work() AS VOID
@@ -199,9 +213,32 @@ Promise 按**单消费者**使用：一个任务的结果只交给一个接收�
 
 这里没有进入事件循环，局部 Promise 在普通子程序返回时已被释放，因此不会打印“任务体”。这不是后台持续运行的任务，也不是“忘了等，程序退出前会自动替你等完”。当前没有用户级 `CANCEL` 语句。
 
-取消不会撤销已经发生的副作用，不会执行尚未到达的用户语句，也不能当成 `FINALLY`。挂起的连接操作若尚未交出 stream，取消会关闭其内部连接 socket；取消 accept/recv/send 不会顺便关闭调用方持有的 listener/stream。成功取得的 `HANDLE` 仍需显式关闭，已完成但未取走的句柄结果也不能假设会自动关闭底层资源。
+取消不会撤销已发生的副作用，也不会执行尚未到达的用户语句。尚未完成的 `CONNECT_ASYNC` 被取消时会关闭内部 socket；取消 accept/recv/send 时，调用方仍须关闭自己持有的 listener/stream。
 
-因此，对必须完成的工作应显式等待；对必须关闭的资源应设计明确的同步错误处理与关闭路径。不要把 Promise 丢弃当成通用资源管理器。
+### 托管句柄结果
+
+任务完成后，Promise 持有字符串或托管句柄结果，直到取值转移所有权，或丢弃任务时自动释放。返回裸句柄的任务（如 `CONNECT_ASYNC` 和 `ACCEPT_ASYNC`）只保存 token；完成后丢弃这类 Promise 不会关闭底层资源。
+
+下面让 Promise 持有缓冲区，`SYNC` 将所有权转给局部变量 `packet`，用完后随作用域自动释放：
+
+```basic
+10 USE SYS.BINARY AS B
+20 ASYNC SUB make_packet() AS MANAGED HANDLE AS BUFFER
+30 DIM bytes AS MANAGED HANDLE AS BUFFER = B.HEX_DECODE("00FF")
+40 RETURN bytes
+50 .ENDSUB
+60 SUB main AS PUBLIC AS VOID
+70 DIM pending AS PROMISE OF MANAGED HANDLE AS BUFFER AS VAR
+80 pending = CALL make_packet()
+90 DIM packet AS MANAGED HANDLE AS BUFFER AS VAR
+100 packet = SYNC pending
+110 IF packet <> NULL THEN
+120 PRINT B.HEX_ENCODE(packet)
+130 .ENDIF
+140 .ENDSUB
+150 CALL main
+160 END
+```
 
 ## 12.6 native 后端的实现与边界
 
@@ -211,13 +248,13 @@ Promise 按**单消费者**使用：一个任务的结果只交给一个接收�
 - `_resume`：通过状态 `switch` 进入起点或上次 `AWAIT` 的恢复点；挂起前弹出异常垫并返回调度器。
 - `_cleanup`：释放帧拥有的局部值、参数和临时资源；完成、失败、取消共用这条回收路径。
 
-`IF` / `FOR` / `WHILE` 可跨 `AWAIT`，循环上界、步长、赋值目标地址及 GOSUB 返回栈保存在堆帧中。参数快照包含 STRING、SYMBOL、ERROR 与托管 ENTITY；取错误按值实参仍受现有前端类型检查约束。Windows x64 clang 已通过真实可执行文件和 `-O0` / `-O2` 清理探针验证。
+`IF` / `FOR` / `WHILE` 可跨 `AWAIT`，循环上界、步长、赋值目标地址及 GOSUB 返回栈保存在堆帧中。参数快照包含定长值类型数组（`NUM`、`BOOL`、裸 `HANDLE` 等）、`STRING`、`SYMBOL`、`ERROR` 和可复制的 `ENTITY`。Windows x64 clang 已通过真实可执行文件和 `-O0` / `-O2` 清理探针验证。
 
 当前 native 特有边界：
 
-- `GOTO` / `GOSUB` 仅支持同一结构化作用域内跳转；跨 IF/FOR/WHILE/TRY 作用域会报错。
-- 异步数组按值参数、PROMISE 数组，以及协程帧中包含 PROMISE 或托管数组字段的 ENTITY 暂不支持。
+- 普通 `GOTO` / `GOSUB` 使用同一结构化作用域内的标签。显式 `SCOPE` 或独占资源（含 Promise）启用受检跳转规则，最终也不能跳入其它作用域或越过仍存活的局部声明和借用绑定。含托管句柄、托管容器或相应独占字段的子程序禁用 `GOSUB`。
+- native 协程帧暂不支持 `PROMISE` 数组，或含 `PROMISE` 字段或托管数组字段的 `ENTITY`。`STRING` 等托管数组按值参数在前端即被拒绝。
 - 跨 C 模块调用异步子程序已接入 `_start` ABI；跨该边界的 ENTITY / ERROR 按值参数暂不支持。用户模块仍沿用现有 C／库产物链接路径，主程序协程由手写 IR 生成。
-- 异常跳转仍沿用 native 现有的 Windows clang ABI；其他目标的异常 ABI 适配不属于本次覆盖范围。
+- native 异常跳转目前按 Windows x64 clang 的 ABI 生成并验证；Linux / macOS 的 native 异步异常处理尚未验证。
 
 `tests/test_native_async_integration.py` 验证跨模块 SYNC/AWAIT、BOOL/STRING 参数、模块错误传播，以及同一事件循环下的本机 TCP connect/accept/recv/send。

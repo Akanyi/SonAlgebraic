@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from installer import smoke
+from sonalgebraic import __version__
 
 
 @pytest.fixture(params=["plain", "parent-alias", "windows-short"])
@@ -42,7 +43,7 @@ def test_cli_surface_checks_install_path_case_insensitively(monkeypatch: pytest.
 
     def fake_run(command, *, timeout):
         output = {
-            "--version": "sonc 0.2.1",
+            "--version": f"sonc {__version__}",
             "--help": "check build run pack slib doctor",
             "doctor": f"SADK 安装目录: {str(reported).swapcase()}",
             "definitely-not-a-command": "未知子命令",

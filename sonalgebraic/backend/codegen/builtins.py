@@ -1,9 +1,9 @@
-"""内置模块调用映射：SYMBOL 代数、STRING、NET、FILE、DESKTOP、BINARY、LIST、MAP、GUI。"""
+"""内置模块调用到 C 运行时的映射。"""
 from __future__ import annotations
 
 from ...analysis.builtin_effects import ArgumentEffect, builtin_effect
 from ...analysis.resource_traits import handle_close_owned_function, handle_drop_prefix
-from ...analysis.typesys import c_type, is_managed_resource, is_string, resolve_managed_container_function
+from ...analysis.typesys import STRING, c_type, is_bool, is_handle, is_managed_resource, is_string, is_symbol, resolve_draw_function, resolve_managed_container_function
 from ...core import ast
 from ...core.errors import SonCompileError
 from ...core.names import split_module_member
@@ -13,8 +13,7 @@ from .base import c_string, CGenBase
 # 这些成员的参数只有句柄、下标和 key，runtime 函数名就是 `<前缀>_<成员名小写>`。
 _CONTAINER_PLAIN_MEMBERS = {"LENGTH", "CLEAR", "CLOSE", "REMOVE", "HAS"}
 
-# 元素要进容器的成员：最后一个参数走 void*，得先落到临时量再取址。复制形态和移动形态
-# 共用同一套发射，差别只在 runtime 那头——copy 读它，move 读完再把它清空。
+# 元素要进容器的成员：复制时传暂存区，移动资源时传拥有者的实际槽位。
 _CONTAINER_ELEMENT_IN_MEMBERS = {"PUSH", "PUSH_MOVE", "INSERT", "INSERT_MOVE", "SET", "SET_MOVE"}
 
 # 元素要出容器的成员：runtime 把值写进调用方给的槽位，返回的是成功标志而不是元素本身。
@@ -50,25 +49,41 @@ class BuiltinsMixin(CGenBase):
         if signature is None:
             return None
         member = (split_module_member(expr.name) or ("", ""))[1].upper()
-        args = [self.expr(arg) for arg in expr.args]
+        takes_element = member in _CONTAINER_ELEMENT_IN_MEMBERS
+        args = [self.expr(arg) for arg in (expr.args[:-1] if takes_element else expr.args)]
+        if member == "KEYS":
+            return self.owned_call_result(f"sa_dict_keys({args[0]}, {self.value_ops_ref(STRING)})", signature[1])
         # 前缀就是析构函数那套名字的来源（sa_vec / sa_dict），容器的全部 API 共用它
         prefix = handle_drop_prefix(self.type_of(expr.args[0]))
         if member in _CONTAINER_ELEMENT_OUT_MEMBERS:
             return self.container_element_out(prefix, member, signature[1], args)
         if member == "BORROW":
             return self.container_element_borrow(prefix, signature[1], args)
-        if member in _CONTAINER_ELEMENT_IN_MEMBERS:
-            # runtime 收 void*，所以元素得先落到一块能取址的内存——表达式本身不一定有地址
-            # （字面量尤其没有）。临时量的类型直接取这个参数位的类型，ops 表的 size 就是按
-            # 它算的。不加 const：移动形态要靠这块内存回写清空。
-            temp = self.next_temp()
-            self.add_prelude(f"{c_type(signature[0][-1])} {temp} = {args[-1]};")
-            args = [*args[:-1], f"&{temp}"]
+        if takes_element:
+            args.append(self.container_element_in(expr.args[-1], signature[0][-1], member.endswith("_MOVE")))
         elif member not in _CONTAINER_PLAIN_MEMBERS:
             # 不能静默交回旧表：那会生成一个函数名对得上、槽位表却错的调用。
             raise SonCompileError(f"{expr.name} 作用在托管容器上的代码生成还没接入", expr.line_no)
         call = f"{prefix}_{member.lower()}({', '.join(args)})"
         return self.managed_first_arg_call(expr, call, args) or call
+
+    def container_element_in(self, expr: ast.Expr, element: ast.TypeSpec, move: bool) -> str:
+        if move and self.type_has_managed_resources(element):
+            # 成功时 runtime 清空实际变量，失败时保留它供作用域析构。
+            return f"&({self.expr(expr)})"
+        # 用元素类型暂存字面量和隐式转换，确保字节布局与 ops 一致。
+        builds_symbol = is_symbol(element) and (
+            not is_symbol(self.type_of(expr)) or isinstance(expr, ast.Binary)
+            or isinstance(expr, ast.CallExpr) and self.is_math_function(expr.name, "POW")
+        )
+        value = self.symbol_expr(expr) if builds_symbol else self.expr(expr)
+        if is_bool(element):
+            value = self.bool_value(expr, value)
+        temp = self.next_temp()
+        self.add_prelude(f"{c_type(element)} {temp} = {value};")
+        if builds_symbol:
+            self.add_cleanup(f"sa_symbol_free({temp});")
+        return f"&{temp}"
 
     def container_element_out(self, prefix: str, member: str, element: ast.TypeSpec, args: list[str]) -> str:
         """GET／TAKE：元素落到临时量，所有权归调用方。
@@ -87,7 +102,7 @@ class BuiltinsMixin(CGenBase):
         call = f"{prefix}_{member.lower()}({', '.join([*args, f'&{temp}'])})"
         if is_string(element):
             # 下标越界时 runtime 完全不碰 out，而 STRING 的零值是 NULL——交给 printf 是 UB。
-            # 补一份空串和旧 sa_strlist_get 越界时的行为一致，错因去 LAST_ERROR 查。
+            # 补一份空串和旧 sa_strlist_get 越界时的行为一致，错因去 LAST_ERROR_MANAGED 查。
             self.add_prelude(f'if (!{call}) {{ {temp} = sa_strdup(""); }}')
         else:
             # 其余元素类型的零值本身就是合理的失败结果：数值是 0，SYMBOL／callable 是 NULL，
@@ -103,7 +118,7 @@ class BuiltinsMixin(CGenBase):
         runtime 给的是槽位内部的地址，所以解引用读到的就是容器那份本体；语义层只让它落到
         `f=` 的右侧，ownership 在借用存续期间冻结容器，realloc 搬走这块地址的路都被堵住。
         越界／key 不存在时 runtime 返回 NULL，这里退回零值——STRING 用静态空串而不是
-        `sa_strdup("")`：借用不分配，这个值也没有谁会来释放它。失败原因照旧查 LAST_ERROR。
+        `sa_strdup("")`：借用不分配，这个值也没有谁会来释放它。失败原因查 LAST_ERROR_MANAGED。
         """
         ctype = c_type(element)
         slot = self.next_temp()
@@ -154,6 +169,7 @@ class BuiltinsMixin(CGenBase):
             "SLICE": "sa_str_slice",
             "UPPER": "sa_str_upper",
             "LOWER": "sa_str_lower",
+            "TRIM": "sa_str_trim",
             "REPLACE": "sa_str_replace",
         }
         if member in heap_returning:
@@ -229,6 +245,10 @@ class BuiltinsMixin(CGenBase):
             self.add_prelude(f"char* {temp} = sa_net_urlencode({args[0]});")
             self.add_cleanup(f"free({temp});")
             return temp
+        if member == "STREAM_LOCAL_PORT":
+            temp = self.next_temp()
+            self.add_prelude(f"long long {temp} = sa_net_stream_local_port({args[0]});")
+            return temp
         direct = {
             "TCP_CONNECT": "sa_net_tcp_connect",
             "TLS_CONNECT": "sa_net_tls_connect",
@@ -250,13 +270,15 @@ class BuiltinsMixin(CGenBase):
             "UDP_CLOSE": "sa_net_udp_close",
             "LOCAL_PORT": "sa_net_tcp_listener_local_port",
             "UDP_LOCAL_PORT": "sa_net_udp_local_port",
-            # 异步 I/O：返回 PROMISE 句柄（SaHandle）。生命周期由 AWAIT/SYNC 尾部的
-            # sa_promise_release 接管，故这里不登记 cleanup——和同步版一样直接拼调用。
             "ACCEPT_ASYNC": "sa_net_accept_promise",
             "RECV_ASYNC": "sa_net_recv_promise",
             "SEND_ASYNC": "sa_net_send_promise",
             "CONNECT_ASYNC": "sa_net_connect_promise",
         }
+        if member in {"ACCEPT_ASYNC", "RECV_ASYNC", "SEND_ASYNC", "CONNECT_ASYNC"}:
+            call = f"{direct[member]}({', '.join(args)})"
+            call = self.managed_first_arg_call(expr, call, args) or call
+            return self.owned_call_result(call, self.type_of(expr))
         if member in direct:
             call = f"{direct[member]}({', '.join(args)})"
             return self.managed_first_arg_call(expr, call, args) or call
@@ -274,8 +296,10 @@ class BuiltinsMixin(CGenBase):
             return None
         member = split[1].upper()
         args = ["0" if isinstance(arg, ast.NullLiteral) else self.expr(arg) for arg in expr.args]
-        if member in {"READ", "WRITE", "SEEK", "TELL", "SIZE", "CLOSE"} and isinstance(expr.args[0], ast.NullLiteral):
-            args[0] = "0"
+        if member in {"READ_BUFFER", "WRITE_BUFFER"}:
+            temp = self.next_temp()
+            self.add_prelude(f"long long {temp} = sa_file_{member.lower()}({', '.join(args)});")
+            return temp
         direct = {
             "OPEN": "sa_file_open",
             "WRITE": "sa_file_write",
@@ -406,6 +430,7 @@ class BuiltinsMixin(CGenBase):
             "GET_STR": "sa_strlist_get",
             "JOIN_STR": "sa_strlist_join",
             "LAST_ERROR": "sa_list_last_error_copy",
+            "LAST_ERROR_MANAGED": "sa_container_last_error_copy",
         }
         if member in heap:
             temp = self.next_temp()
@@ -444,6 +469,7 @@ class BuiltinsMixin(CGenBase):
         heap = {
             "GET_STR": "sa_strmap_get",
             "LAST_ERROR": "sa_map_last_error_copy",
+            "LAST_ERROR_MANAGED": "sa_container_last_error_copy",
         }
         if member in heap:
             temp = self.next_temp()
@@ -482,3 +508,31 @@ class BuiltinsMixin(CGenBase):
             self.add_cleanup(f"free({temp});")
             return temp
         return None
+
+    def draw_function_call(self, expr: ast.CallExpr) -> str | None:
+        signature = resolve_draw_function(expr.name, self.checked.uses)
+        if signature is None:
+            return None
+        params, result_type = signature
+        member = expr.name.rsplit(".", 1)[1].lower()
+        function = f"sa_draw_{member}"
+        if member in {"close", "close_texture"}:
+            arg = expr.args[0]
+            if is_managed_resource(self.type_of(arg)):
+                value = self.expr(arg)
+                return self.managed_first_arg_call(expr, f"{function}({value})", [value])
+
+        # Evaluate arguments before the call so surrounding expressions see event and error state in order.
+        args = []
+        for arg, param in zip(expr.args, params):
+            value = "0" if isinstance(arg, ast.NullLiteral) and is_handle(param) else self.expr(arg)
+            if is_bool(param):
+                value = self.bool_value(arg, value)
+            temp = self.next_temp()
+            self.add_prelude(f"{c_type(param)} {temp} = {value};")
+            args.append(temp)
+        temp = self.next_temp()
+        self.add_prelude(f"{c_type(result_type)} {temp} = {function}({', '.join(args)});")
+        if is_string(result_type):
+            self.add_cleanup(f"free({temp});")
+        return temp

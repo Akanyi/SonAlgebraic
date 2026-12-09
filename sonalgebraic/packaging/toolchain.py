@@ -98,50 +98,75 @@ def compile_dynamic_library(c_paths: list[Path], include_dir: Path, output_dir: 
     link_lib_args = link_library_args(link_libs or [])
     if "windows" in normalized:
         import_lib = output_dir / dynamic_import_lib_name(module, normalized)
-        command = [*compiler_cmd, "-shared", "-o", str(dll_path), *(str(obj) for obj in objects), f"-Wl,--out-implib,{import_lib}", *link_lib_args]
+        shared_flags = ["-shared", f"-Wl,--out-implib,{import_lib}"]
     elif "darwin" in normalized or "macos" in normalized:
-        command = [*compiler_cmd, "-dynamiclib", "-o", str(dll_path), *(str(obj) for obj in objects), *link_lib_args]
+        shared_flags = ["-dynamiclib", f"-Wl,-install_name,@rpath/{dll_name}", "-Wl,-rpath,@loader_path"]
     else:
-        command = [*compiler_cmd, "-shared", "-fPIC", "-o", str(dll_path), *(str(obj) for obj in objects), *link_lib_args]
+        # RUNPATH on the executable does not apply to a shared library's own dependencies.
+        shared_flags = ["-shared", "-fPIC", f"-Wl,-soname,{dll_name}", "-Wl,-rpath,$ORIGIN"]
 
+    command = [*compiler_cmd, *shared_flags, "-o", str(dll_path), *(str(obj) for obj in objects), *link_lib_args]
     run_tool(command, "动态库链接失败")
     return DynamicLibraryResult(normalized, dll_path, import_lib)
 
 
 def static_toolchain(target: str) -> tuple[list[str], list[str]]:
-    if target != host_target():
-        if shutil.which("zig"):
-            return ["zig", "cc", "-target", target], ["zig", "ar"]
-        raise SonCompileError(f"交叉编译 target `{target}` 需要安装 zig")
+    is_host = target == host_target()
+    if is_host:
+        compiler = _host_library_compiler(target)
+        if compiler and (archiver := find_archiver(target)):
+            return [compiler], [archiver]
 
-    if shutil.which("gcc") and find_archiver():
-        return ["gcc"], [find_archiver() or "ar"]
-    if shutil.which("clang") and find_archiver():
-        return ["clang"], [find_archiver() or "ar"]
-    if shutil.which("zig"):
-        return ["zig", "cc", "-target", target], ["zig", "ar"]
+    if zig := shutil.which("zig"):
+        return [zig, "cc", "-target", target], [zig, "ar"]
+    if not is_host:
+        raise SonCompileError(f"交叉编译 target `{target}` 需要安装 zig")
+    if target.endswith("-windows-gnu"):
+        raise SonCompileError(f"生成 `{target}` 静态库需要匹配目标的 MinGW gcc/clang 和 ar，或 zig")
     raise SonCompileError("未找到可用于生成静态库的 gcc/clang/zig 和 ar")
 
 
 def dynamic_compiler_cmd(target: str) -> list[str]:
-    if target != host_target():
-        if shutil.which("zig"):
-            return ["zig", "cc", "-target", target]
+    is_host = target == host_target()
+    if is_host and (compiler := _host_library_compiler(target)):
+        return [compiler]
+    if zig := shutil.which("zig"):
+        return [zig, "cc", "-target", target]
+    if not is_host:
         raise SonCompileError(f"交叉编译动态库 target `{target}` 需要安装 zig")
-
-    if shutil.which("gcc"):
-        return ["gcc"]
-    if shutil.which("clang"):
-        return ["clang"]
-    if shutil.which("zig"):
-        return ["zig", "cc", "-target", target]
+    if target.endswith("-windows-gnu"):
+        raise SonCompileError(f"生成 `{target}` 动态库需要匹配目标的 MinGW gcc/clang，或 zig")
     raise SonCompileError("未找到可用于生成动态库的 gcc/clang/zig")
 
 
-def find_archiver() -> str | None:
-    for name in ("ar", "gcc-ar", "llvm-ar"):
-        if shutil.which(name):
-            return name
+def _host_library_compiler(target: str) -> str | None:
+    if not target.endswith("-windows-gnu"):
+        return shutil.which("gcc") or shutil.which("clang")
+
+    # Cygwin GCC and MSVC Clang can emit COFF, but do not match the package's GNU ABI.
+    arch = target.partition("-")[0]
+    for name in ("gcc", f"{arch}-w64-mingw32-gcc", "clang"):
+        path = shutil.which(name)
+        if not path:
+            continue
+        try:
+            probe = subprocess.run([path, "-dumpmachine"], text=True, capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        machine = probe.stdout.strip().lower()
+        if probe.returncode == 0 and machine.startswith(f"{arch}-") and machine.endswith(("-mingw32", "-windows-gnu")):
+            return path
+    return None
+
+
+def find_archiver(target: str | None = None) -> str | None:
+    names = ("ar", "gcc-ar", "llvm-ar")
+    if target and target.endswith("-windows-gnu"):
+        arch = target.partition("-")[0]
+        names = (f"{arch}-w64-mingw32-ar", *names)
+    for name in names:
+        if path := shutil.which(name):
+            return path
     return None
 
 

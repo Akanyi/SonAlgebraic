@@ -39,7 +39,8 @@ class EntitiesMixin(NativeGenBase):
         if split:
             alias, member = split
             module = self.checked.external_modules.get(alias)
-            return module.entities.get(member.lower()) if module is not None else None
+            entity = module.entities.get(member.lower()) if module is not None else None
+            return entity if entity is not None and entity.visibility == "PUBLIC" else None
         return self.checked.entities.get(subtype.lower())
 
     def entity_field(self, type_spec: ast.TypeSpec, field_name: str, line_no: int) -> tuple[int, ast.Declaration]:

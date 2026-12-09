@@ -16,13 +16,14 @@ import subprocess
 
 import pytest
 
-from conftest import REPO_ROOT, compile_c, requires_c_compiler
+from conftest import REPO_ROOT, compile_c, require_sdl3, requires_c_compiler
 from sonalgebraic.analysis.semantics import check_program
 from sonalgebraic.analysis.typesys import runtime_features_for_program
 from sonalgebraic.backend import runtime_slicer as slicer
 from sonalgebraic.backend.c_runtime import RUNTIME_IMPL
 from sonalgebraic.backend.codegen import generate_c
 from sonalgebraic.driver.compiler import find_c_compiler, gc_section_flags
+from sonalgebraic.driver.draw import draw_build_args
 from sonalgebraic.frontend.parser import parse_program
 
 EXAMPLES = REPO_ROOT / "examples"
@@ -80,7 +81,7 @@ def test_feature_blocks_are_kept_whole() -> None:
     整块取舍才安全。
     """
     features = {name for fragment in slicer.fragments() for name in fragment.features}
-    assert features == {"net", "file", "desktop", "binary", "list", "map", "gui", "async", "container"}
+    assert features == {"net", "file", "desktop", "binary", "list", "map", "gui", "draw", "async", "container"}
 
 
 def test_feature_code_is_not_pulled_in_by_symbol_reference() -> None:
@@ -103,6 +104,20 @@ def test_comments_do_not_inflate_the_closure() -> None:
     assert slicer.runtime_symbols_in("/* 见 sa_binary_range */ x = 1;") == set()
     assert slicer.runtime_symbols_in("// sa_symbol_deriv 在这里\ny = 2;") == set()
     assert "sa_strdup" in slicer.runtime_symbols_in("char* p = sa_strdup(s);")
+
+
+def test_string_data_does_not_add_or_hide_runtime_dependencies() -> None:
+    c = compile_c(_wrap(
+        '20 PRINT "sa_symbol_deriv"\n30 PRINT "/*"\n40 PRINT STRING(1)\n50 PRINT "*/"'
+    ))
+    assert "SaSymbol sa_symbol_deriv(" not in c
+    assert "char* sa_to_string_long(long long value) {" in c
+
+    ir = r'''@.str = private constant [17 x i8] c"@sa_symbol_deriv\00"
+    ; @sa_symbol_simplify
+    call void @sa_error_clear(ptr @sa_current_error)
+    '''
+    assert slicer.runtime_symbols_in_ir(ir) == {"sa_error_clear", "sa_current_error"}
 
 
 # --------------------------------------------------------------------------
@@ -156,17 +171,16 @@ def test_runtime_shrinks_a_lot() -> None:
 # --------------------------------------------------------------------------
 
 
-def _single_file_examples() -> list[str]:
+def _single_file_examples() -> list[dict]:
     """能走单文件模式的示例。用户模块类的走另一条路径，由模块模式那条测试覆盖。"""
     # 按目录明确分离用户模块；解析/语义错误必须变成测试失败，不能被当成非示例悄悄跳过。
     entries = json.loads((EXAMPLES / "catalog.json").read_text(encoding="utf-8"))["examples"]
-    return [str(Path(entry["path"]).with_suffix("")).replace("\\", "/") for entry in entries
-            if entry["kind"] == "program" and not entry["path"].startswith("modules/")]
+    return [entry for entry in entries if entry["kind"] == "program" and not entry["path"].startswith("modules/")]
 
 
 @requires_c_compiler
-@pytest.mark.parametrize("name", _single_file_examples())
-def test_every_example_still_compiles(name: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize("entry", _single_file_examples(), ids=lambda entry: entry["path"].removesuffix(".sa"))
+def test_every_example_still_compiles(entry: dict, tmp_path: Path) -> None:
     """按需注入漏一个函数就是编译失败，不是静默错误——所以真编译是最硬的检查。
 
     这批示例横跨 STRING / SYMBOL / ERROR / FILE / LIST / MAP / BINARY / NET / GUI，
@@ -177,10 +191,16 @@ def test_every_example_still_compiles(name: str, tmp_path: Path) -> None:
     if compiler == "cl":
         pytest.skip("MSVC 的命令行形状不同，这条只覆盖 gcc/clang 系")
 
+    flags = []
+    if entry.get("build_requires") == "sdl3":
+        require_sdl3()
+        flags, _ = draw_build_args({"draw"}, None)
+        flags = [flag for flag in flags if flag.startswith(("-I", "-D"))]
+    name = entry["path"].removesuffix(".sa")
     c_file = tmp_path / "example.c"
     c_file.write_text(_example_c(name), encoding="utf-8")
     proc = subprocess.run(
-        [compiler, "-c", "-O2", "-std=c11", "-o", os.devnull, str(c_file)],
+        [compiler, "-c", "-O2", "-std=c11", *flags, "-o", os.devnull, str(c_file)],
         capture_output=True,
         text=True,
     )
@@ -251,3 +271,10 @@ def test_selected_features_match_the_program() -> None:
     checked = check_program(parse_program("5 USE SYS.MAP AS M\n" + _wrap("20 PRINT 1")))
     # MAP.KEYS() 返回 STR_LIST 句柄，map runtime 直接调 list runtime，必须连带
     assert runtime_features_for_program(checked.program, checked.uses) == {"map", "list"}
+
+
+def test_draw_event_constants_do_not_pull_in_sdl() -> None:
+    source = "5 USE SYS.DRAW AS D\n" + _wrap("20 PRINT D.EVENT_CLOSE")
+    checked = check_program(parse_program(source))
+    assert runtime_features_for_program(checked.program, checked.uses) == set()
+    assert "<SDL3/SDL.h>" not in generate_c(checked)

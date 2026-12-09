@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from ...analysis.semantics import Symbol
-from ...analysis.typesys import is_cptr, is_error, is_handle, is_managed_resource, is_numeric, is_promise, is_ptr, is_string, is_sub_ptr, is_sub_type, is_symbol, same_type_spec, sub_signature
+from ...analysis.typesys import is_cptr, is_error, is_handle, is_managed_resource, is_promise, is_ptr, is_string, is_sub_ptr, is_sub_type, is_symbol, same_type_spec, sub_signature
 from ...core import ast
 from ...core.errors import SonCompileError
 from .base import CGenBase
@@ -254,7 +254,7 @@ class StmtsMixin(CGenBase):
         return_type = self.current_sub_return_type()
         if self.type_has_managed_resources(return_type) or is_promise(return_type):
             return self.owned_value_lines(expr, return_type, indent)
-        prelude, value, cleanup = self.expr_with_prelude(expr)
+        prelude, value, cleanup = self.expr_with_prelude(expr, return_type)
         if is_handle(return_type) and isinstance(expr, ast.NullLiteral):
             value = "0"
         temp = self.next_temp()
@@ -281,12 +281,12 @@ class StmtsMixin(CGenBase):
             return [*(f"{pad}{line}" for line in prelude), f"{pad}SaSymbol {temp} = {value};", *(f"{pad}{line}" for line in cleanup)], temp
         prelude, value, cleanup = self.expr_with_prelude(expr)
         lines = [f"{pad}{line}" for line in prelude]
-        if is_managed_resource(type_spec):
+        if is_managed_resource(type_spec) or is_promise(type_spec):
             self.adopt_temp_cleanup(value, type_spec, cleanup)
             if isinstance(expr, ast.NullLiteral):
                 value = "0"
             lines.append(f"{pad}{c_type} {temp} = {value};")
-        elif is_promise(type_spec) or self.adopt_temp_cleanup(value, type_spec, cleanup):
+        elif self.adopt_temp_cleanup(value, type_spec, cleanup):
             lines.append(f"{pad}{c_type} {temp} = {value};")
         elif is_sub_type(type_spec):
             lines.append(f"{pad}SaCallable* {temp} = sa_callable_retain({value});")
@@ -338,10 +338,23 @@ class StmtsMixin(CGenBase):
             return [f"{pad}sa_callable_release({target});", f"{pad}{target} = {value};"]
         return [f"{pad}sa_callable_set(&{target}, {value});"]
 
+    def error_store_lines(self, target: str, value: str, cleanup: list[str], indent: int) -> list[str]:
+        """ERROR 赋值：刚返回的临时结构体直接接管，其余深拷贝一份独立 message 并保留原元数据。"""
+        pad = "    " * indent
+        if self.adopt_temp_cleanup(value, ast.TypeSpec("ERROR"), cleanup):
+            return [f"{pad}sa_error_clear(&{target});", f"{pad}{target} = {value};"]
+        copy = self.next_temp()
+        return [
+            f"{pad}SaError {copy} = {{0, \"ERR_NONE\", NULL, 0, NULL}};",
+            f"{pad}sa_set_error(&{copy}, &({value}));",
+            f"{pad}sa_error_clear(&{target});",
+            f"{pad}{target} = {copy};",
+        ]
+
     def discarded_call_lines(self, call: str, return_type: ast.TypeSpec, indent: int) -> list[str]:
         """丢弃返回值的调用（TRY CALL f()）：托管类型的返回值归调用方所有，不接就得当场释放。"""
         pad = "    " * indent
-        if not self.type_has_managed_resources(return_type):
+        if not self.type_has_managed_resources(return_type) and not is_promise(return_type):
             return [f"{pad}{call};"]
         temp = self.next_temp()
         return [f"{pad}{self.c_type(return_type)} {temp} = {call};", *self.local_resource_cleanup_lines([(temp, return_type)], indent)]
@@ -397,9 +410,9 @@ class StmtsMixin(CGenBase):
                 lines.append(f"{pad}{name} = {new_tmp};")
                 lines.extend(f"{pad}{line}" for line in sym_cleanup)
                 return lines
-            prelude, value, cleanup = self.expr_with_prelude(stmt.expr)
+            prelude, value, cleanup = self.expr_with_prelude(stmt.expr, stmt.type_spec)
             lines.extend(f"{pad}{line}" for line in prelude)
-            if is_managed_resource(stmt.type_spec):
+            if is_managed_resource(stmt.type_spec) or is_promise(stmt.type_spec):
                 if isinstance(stmt.expr, ast.NullLiteral):
                     value = "0"
                 lines.extend(self.handle_store_lines(name, value, stmt.type_spec, cleanup, indent))
@@ -407,6 +420,8 @@ class StmtsMixin(CGenBase):
                 lines.extend(self.string_store_lines(name, value, cleanup, indent))
             elif is_sub_type(stmt.type_spec):
                 lines.extend(self.callable_store_lines(name, value, cleanup, indent))
+            elif is_error(stmt.type_spec):
+                lines.extend(self.error_store_lines(name, value, cleanup, indent))
             elif stmt.type_spec.name == "ENTITY" and self.type_has_managed_resources(stmt.type_spec):
                 lines.extend(self.entity_store_lines(name, value, stmt.type_spec, cleanup, indent))
             else:
@@ -433,8 +448,9 @@ class StmtsMixin(CGenBase):
         lines = [self.source_comment(stmt.line_no, indent)]
         if isinstance(stmt.expr, ast.VarRef):
             source_c = self.c_value(stmt.expr.name)
+            cleanup = []
         else:
-            prelude, source_c, _cleanup = self.expr_with_prelude(stmt.expr)
+            prelude, source_c, cleanup = self.expr_with_prelude(stmt.expr)
             lines.extend(f"{pad}{line}" for line in prelude)
         # 目标旧值先释放，复用块尾清理的发射逻辑（按类型 free / sa_symbol_free / sa_error_clear / 逐字段）
         lines.extend(self.local_resource_cleanup_lines([(target_c, target_type)], indent))
@@ -445,16 +461,18 @@ class StmtsMixin(CGenBase):
             self.unregister_local_resource(target_c)
             if self.async_frame_stack and target_c.startswith("f->"):
                 lines.append(f"{pad}f->sa_borrowed_{target_c.removeprefix('f->')} = 1;")
+        lines.extend(f"{pad}{line}" for line in cleanup)
         return lines
 
     def assign_stmt(self, stmt: ast.Assign, indent: int) -> list[str]:
         pad = "    " * indent
+        target_type = self.type_of(stmt.target)
         # 函数引用不持有任何资源，f= 就是普通赋值（m= 语义层已拦下），不走所有权转移
-        fn_ref = isinstance(stmt.expr, ast.SubRef) or (isinstance(stmt.target, ast.VarRef) and is_sub_ptr(self.type_of(stmt.target)))
+        fn_ref = isinstance(stmt.expr, ast.SubRef) or (isinstance(stmt.target, ast.VarRef) and is_sub_ptr(target_type))
         if stmt.mode != "copy" and not fn_ref:
             return self.ownership_assign_stmt(stmt, indent)
         # SYMBOL 变量赋值走独立路径：symbol_expr 自带 prelude（DERIV/SUBST 产生临时量）
-        if isinstance(stmt.target, ast.VarRef) and is_symbol(self.type_of(stmt.target)):
+        if isinstance(stmt.target, ast.VarRef) and is_symbol(target_type):
             name = stmt.target.name
             sym_prelude, sym_value, sym_cleanup = self.symbol_expr_with_prelude(stmt.expr)
             lines = [self.source_comment(stmt.line_no, indent), *(f"{pad}{line}" for line in sym_prelude)]
@@ -465,11 +483,10 @@ class StmtsMixin(CGenBase):
             lines.append(f"{pad}{self.c_value(name)} = {new_tmp};")
             lines.extend(f"{pad}{line}" for line in sym_cleanup)
             return lines
-        prelude, value, cleanup = self.expr_with_prelude(stmt.expr)
+        prelude, value, cleanup = self.expr_with_prelude(stmt.expr, target_type)
         lines = [self.source_comment(stmt.line_no, indent), *(f"{pad}{line}" for line in prelude)]
 
         if isinstance(stmt.target, ast.Deref):
-            target_type = self.type_of(stmt.target)
             if target_type.name == "ENTITY" and self.type_has_managed_resources(target_type):
                 target_prelude, target_expr, target_cleanup = self.expr_with_prelude(stmt.target.expr)
                 lines.extend(f"{pad}{line}" for line in target_prelude)
@@ -491,7 +508,6 @@ class StmtsMixin(CGenBase):
             return lines
 
         if isinstance(stmt.target, ast.Index):
-            target_type = self.type_of(stmt.target)
             if is_string(target_type):
                 lines.append(f"{pad}sa_set_string(&{self.expr(stmt.target)}, {value});")
             else:
@@ -502,9 +518,8 @@ class StmtsMixin(CGenBase):
             return lines
 
         name = stmt.target.name
-        target_type = self.type_of(ast.VarRef(stmt.line_no, name))
         target_root = self.symbols[name.split(".", 1)[0].lower()]
-        if is_managed_resource(target_type):
+        if is_managed_resource(target_type) or is_promise(target_type):
             if isinstance(stmt.expr, ast.NullLiteral):
                 value = "0"
             lines.extend(self.handle_store_lines(self.c_value(name), value, target_type, cleanup, indent))
@@ -513,6 +528,8 @@ class StmtsMixin(CGenBase):
             lines.extend(self.string_store_lines(target_name, value, cleanup, indent))
         elif is_sub_type(target_type):
             lines.extend(self.callable_store_lines(self.c_value(name), value, cleanup, indent))
+        elif is_error(target_type):
+            lines.extend(self.error_store_lines(self.c_value(name), value, cleanup, indent))
         elif target_type.name == "ENTITY" and self.type_has_managed_resources(target_type):
             lines.extend(self.entity_store_lines(self.c_value(name), value, target_type, cleanup, indent))
         else:
@@ -524,33 +541,30 @@ class StmtsMixin(CGenBase):
 
     def input_stmt(self, stmt: ast.Input, indent: int) -> list[str]:
         pad = "    " * indent
-        target = self.symbols[stmt.target.lower()]
+        kind = self.symbols[stmt.target.lower()].type_spec
         name = self.c_value(stmt.target)
         prelude, prompt, cleanup = self.expr_with_prelude(stmt.prompt)
-        # 缓冲区名走 next_temp：固定叫 sa_input_buf 的话，同一个块里读两次输入就是
-        # 两个同名的 char[4096]，C 编译器直接报 redeclaration。native 后端用 alloca
-        # 天然唯一，只有这条路径会踩。
-        buffer = f"{self.next_temp()}_input"
+        line = self.next_temp()
         lines = [self.source_comment(stmt.line_no, indent), *(f"{pad}{line}" for line in prelude)]
-        lines.extend([f"{pad}printf(\"%s\", {prompt});", f"{pad}char {buffer}[4096];", f"{pad}sa_read_line({buffer}, sizeof({buffer}));"])
-        if is_string(target.type_spec):
-            lines.append(f"{pad}sa_set_string(&{name}, {buffer});")
-        elif is_numeric(target.type_spec):
-            cast = "(long long)" if target.type_spec.subtype == "LONG" else ""
-            lines.append(f"{pad}{name} = {cast}sa_number({buffer});")
+        lines.append(f"{pad}char* {line} = sa_input_line({prompt});")
+        if is_string(kind):
+            lines.extend([f"{pad}free({name});", f"{pad}{name} = {line};"])
         else:
-            raise SonCompileError("IO.INPUT 当前只支持 STRING 和 NUM", stmt.line_no)
+            parse_number = "sa_input_long" if kind.subtype == "LONG" else "sa_number"
+            lines.extend([f"{pad}{name} = {parse_number}({line});", f"{pad}free({line});"])
         lines.extend(f"{pad}{line}" for line in cleanup)
         return lines
 
     def try_catch_stmt(self, stmt: ast.TryCatch, indent: int) -> list[str]:
         pad = "    " * indent
-        prelude, args, cleanup = self.call_args_with_prelude(stmt.call_name, stmt.args)
+        sub = self.resolve_called_sub(stmt.call_name)
+        prelude, args, cleanup = self.call_args_with_prelude(stmt.call_name, stmt.args, sub.params)
+        self.adopt_promise_call_args(sub.params, args, cleanup)
         lines = [self.source_comment(stmt.line_no, indent), *(f"{pad}{line}" for line in prelude)]
         lines.append(f"{pad}sa_try_top++;")
         lines.append(f"{pad}if (SA_SETJMP(sa_try_stack[sa_try_top - 1].env) == 0) {{")
         call = f"{self.call_c_name(stmt.call_name)}({', '.join(args)})"
-        lines.extend(self.discarded_call_lines(call, self.resolve_called_sub(stmt.call_name).return_type, indent + 1))
+        lines.extend(self.discarded_call_lines(call, sub.return_type, indent + 1))
         lines.append(f"{pad}    sa_try_top--;")
         lines.append(f"{pad}}} else {{")
         lines.append(f"{pad}    sa_try_top--;")

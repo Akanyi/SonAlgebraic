@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from ...analysis.typesys import DRAW_FUNCTIONS
+from ...core.ast import TypeSpec
+
 
 # native 后端不在 IR 里重写算法，而是 declare + 链接 C 运行时（c_runtime.py 的
 # RUNTIME_SOURCE 已分离编译就绪）。下表是用到的运行时函数对应的 LLVM 声明，
@@ -13,6 +16,7 @@ RUNTIME_SIGNATURES: dict[str, str] = {
     "sa_str_find": "declare i64 @sa_str_find(ptr, ptr)",
     "sa_str_upper": "declare ptr @sa_str_upper(ptr)",
     "sa_str_lower": "declare ptr @sa_str_lower(ptr)",
+    "sa_str_trim": "declare ptr @sa_str_trim(ptr)",
     "sa_str_replace": "declare ptr @sa_str_replace(ptr, ptr, ptr)",
     "sa_net_http_get": "declare ptr @sa_net_http_get(ptr)",
     "sa_net_http_status": "declare i64 @sa_net_http_status(ptr)",
@@ -39,6 +43,7 @@ RUNTIME_SIGNATURES: dict[str, str] = {
     "sa_net_stream_send_buffer": "declare i64 @sa_net_stream_send_buffer(i64, i64, i64, i64)",
     "sa_net_stream_recv_buffer": "declare i64 @sa_net_stream_recv_buffer(i64, i64)",
     "sa_net_stream_close": "declare i32 @sa_net_stream_close(i64)",
+    "sa_net_stream_local_port": "declare i64 @sa_net_stream_local_port(i64)",
     "sa_net_udp_open": "declare i64 @sa_net_udp_open()",
     "sa_net_udp_bind": "declare i32 @sa_net_udp_bind(i64, ptr, i64)",
     "sa_net_udp_connect": "declare i32 @sa_net_udp_connect(i64, ptr, i64)",
@@ -116,6 +121,32 @@ RUNTIME_SIGNATURES: dict[str, str] = {
     "sa_strmap_clear": "declare i32 @sa_strmap_clear(i64)",
     "sa_strmap_close": "declare i32 @sa_strmap_close(i64)",
     "sa_map_last_error_copy": "declare ptr @sa_map_last_error_copy()",
+    # 托管 LIST / MAP。句柄是 uint64_t；元素槽以 C 的布局通过 void* 传递。
+    "sa_vec_new": "declare i64 @sa_vec_new(ptr)",
+    "sa_vec_push": "declare i32 @sa_vec_push(i64, ptr)",
+    "sa_vec_push_move": "declare i32 @sa_vec_push_move(i64, ptr)",
+    "sa_vec_insert": "declare i32 @sa_vec_insert(i64, i64, ptr)",
+    "sa_vec_insert_move": "declare i32 @sa_vec_insert_move(i64, i64, ptr)",
+    "sa_vec_get": "declare i32 @sa_vec_get(i64, i64, ptr)",
+    "sa_vec_borrow": "declare ptr @sa_vec_borrow(i64, i64)",
+    "sa_vec_take": "declare i32 @sa_vec_take(i64, i64, ptr)",
+    "sa_vec_set": "declare i32 @sa_vec_set(i64, i64, ptr)",
+    "sa_vec_set_move": "declare i32 @sa_vec_set_move(i64, i64, ptr)",
+    "sa_vec_remove": "declare i32 @sa_vec_remove(i64, i64)",
+    "sa_vec_length": "declare i64 @sa_vec_length(i64)",
+    "sa_vec_clear": "declare i32 @sa_vec_clear(i64)",
+    "sa_dict_new": "declare i64 @sa_dict_new(ptr)",
+    "sa_dict_set": "declare i32 @sa_dict_set(i64, ptr, ptr)",
+    "sa_dict_set_move": "declare i32 @sa_dict_set_move(i64, ptr, ptr)",
+    "sa_dict_get": "declare i32 @sa_dict_get(i64, ptr, ptr)",
+    "sa_dict_borrow": "declare ptr @sa_dict_borrow(i64, ptr)",
+    "sa_dict_take": "declare i32 @sa_dict_take(i64, ptr, ptr)",
+    "sa_dict_has": "declare i32 @sa_dict_has(i64, ptr)",
+    "sa_dict_remove": "declare i32 @sa_dict_remove(i64, ptr)",
+    "sa_dict_length": "declare i64 @sa_dict_length(i64)",
+    "sa_dict_keys": "declare i64 @sa_dict_keys(i64, ptr)",
+    "sa_dict_clear": "declare i32 @sa_dict_clear(i64)",
+    "sa_container_last_error_copy": "declare ptr @sa_container_last_error_copy()",
     # GUI
     "sa_gui_window": "declare i64 @sa_gui_window(ptr, i64, i64)",
     "sa_gui_button": "declare i64 @sa_gui_button(i64, i64, ptr, i64, i64, i64, i64)",
@@ -155,6 +186,8 @@ RUNTIME_SIGNATURES: dict[str, str] = {
     "sa_file_open": "declare i64 @sa_file_open(ptr, ptr)",
     "sa_file_read": "declare ptr @sa_file_read(i64, i64)",
     "sa_file_write": "declare i64 @sa_file_write(i64, ptr)",
+    "sa_file_read_buffer": "declare i64 @sa_file_read_buffer(i64, i64, i64, i64)",
+    "sa_file_write_buffer": "declare i64 @sa_file_write_buffer(i64, i64, i64, i64)",
     "sa_file_seek": "declare i32 @sa_file_seek(i64, i64, ptr)",
     "sa_file_tell": "declare i64 @sa_file_tell(i64)",
     "sa_file_size": "declare i64 @sa_file_size(i64)",
@@ -190,6 +223,7 @@ RUNTIME_SIGNATURES: dict[str, str] = {
     "free": "declare void @free(ptr)",
     "exit": "declare void @exit(i32)",
     "pow": "declare double @pow(double, double)",
+    "sqrt": "declare double @sqrt(double)",
     # SYMBOL
     "sa_symbol_const": "declare ptr @sa_symbol_const(ptr)",
     "sa_symbol_var": "declare ptr @sa_symbol_var(ptr)",
@@ -208,7 +242,8 @@ RUNTIME_SIGNATURES: dict[str, str] = {
     "sa_callable_set": "declare void @sa_callable_set(ptr, ptr)",
     "sa_callable_fn": "declare ptr @sa_callable_fn(ptr, i32, ptr)",
     # IO
-    "sa_read_line": "declare void @sa_read_line(ptr, i64)",
+    "sa_input_line": "declare ptr @sa_input_line(ptr)",
+    "sa_input_long": "declare i64 @sa_input_long(ptr)",
     "sa_cls": "declare void @sa_cls()",
     "sa_setup_console": "declare void @sa_setup_console()",
     # ERROR / TRY-CATCH
@@ -224,10 +259,31 @@ RUNTIME_SIGNATURES: dict[str, str] = {
     "llvm.frameaddress": "declare ptr @llvm.frameaddress.p0(i32 immarg)",
 }
 
-# 托管句柄的析构三件套命名统一（见 runtime 的 SA_DEFINE_HANDLE_DROP），按前缀批量注入，
+# 托管资源的析构三件套命名统一（见 runtime 的 SA_DEFINE_HANDLE_DROP），按前缀批量注入，
 # 这样新接一个 kind 只需要在 resource_traits 里登记前缀，不用两边各抄三行声明。
 RUNTIME_SIGNATURES.update({
     f"{prefix}_{suffix}": f"declare {result} @{prefix}_{suffix}({argument})"
-    for prefix in ("sa_file", "sa_binary", "sa_net_stream", "sa_net_tcp_listener", "sa_net_udp", "sa_gui_window")
+    for prefix in ("sa_file", "sa_binary", "sa_net_stream", "sa_net_tcp_listener", "sa_net_udp", "sa_gui_window",
+                   "sa_vec", "sa_dict", "sa_draw_window", "sa_draw_texture")
     for suffix, result, argument in (("drop", "void", "i64"), ("drop_value", "void", "ptr"), ("close_owned", "i32", "ptr"))
+})
+
+_DRAW_ABI_TYPES = {"HANDLE": "i64", "STRING": "ptr", "BOOL": "i32", "LONG": "i64", "DOUBLE": "double"}
+
+
+def _draw_abi_type(kind: TypeSpec) -> str:
+    name = kind.subtype if kind.name == "NUM" else kind.name
+    assert name is not None
+    return _DRAW_ABI_TYPES[name]
+
+
+for member, (params, result) in DRAW_FUNCTIONS.items():
+    function = f"sa_draw_{member.lower()}"
+    arguments = ", ".join(_draw_abi_type(param) for param in params)
+    RUNTIME_SIGNATURES[function] = f"declare {_draw_abi_type(result)} @{function}({arguments})"
+
+# Only the address is used; the C runtime defines the table.
+RUNTIME_SIGNATURES.update({
+    f"sa_ops_{kind}": f"@sa_ops_{kind} = external constant i8"
+    for kind in ("long", "double", "float", "bool", "handle", "pointer", "vec", "dict")
 })

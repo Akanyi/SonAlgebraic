@@ -36,6 +36,10 @@ class CoroutinesMixin(NativeGenBase):
     async_context: AsyncContext | None = None
 
     def require_async_frame_type(self, kind: ast.TypeSpec, line_no: int, seen: frozenset[str] = frozenset()) -> None:
+        if kind.array_size is not None:
+            if kind.name == "PROMISE":
+                raise SonCompileError("native ASYNC 帧暂不支持 PROMISE 数组", line_no)
+            return
         if kind.name != "ENTITY" or kind.subtype in seen:
             return
         entity = self.resolve_entity_def(kind)
@@ -208,6 +212,9 @@ class CoroutinesMixin(NativeGenBase):
             raise SonCompileError("AWAIT 只能在 ASYNC SUB 内使用", expr.line_no)
         handle = self.expr(expr.operand)
         self.adopt_temp_cleanup(handle.value, self.type_of_expr(expr.operand))
+        if isinstance(expr.operand, ast.VarRef) and self.is_owned_var(expr.operand.name):
+            ptr, _ = self.varref_ptr(expr.operand.name, expr.operand.line_no)
+            self.emit(f"  store i64 0, ptr {ptr}")
         # start 已经完成按值快照，实参临时量不能带着旧 SSA 值留到下次 resume。
         self.emit(f"  store i64 {handle.value}, ptr %sa_coro_awaited")
         for cleanup in self.temp_cleanup[-1]:
@@ -289,6 +296,8 @@ class CoroutinesMixin(NativeGenBase):
         for param in sub.params:
             if param.by_ref:
                 raise SonCompileError("ASYNC SUB 不支持 AS REF 参数", param.line_no)
+            if param.type_spec.array_size is not None and self.type_has_managed_resources(param.type_spec):
+                raise SonCompileError("native ASYNC SUB 暂不支持托管数组按值参数", param.line_no)
             self.require_async_frame_type(param.type_spec, param.line_no)
             slot = VarSlot(param.name, param.type_spec, self.alloca(self.llvm_type(param.type_spec)))
             ctx.params.append(slot)
@@ -404,6 +413,10 @@ class CoroutinesMixin(NativeGenBase):
                     self.emit(f"  call void @sa_set_error(ptr {target}, ptr {source})")
                 else:
                     self.emit_entity_copy(target, source, kind)
+            elif kind.array_size is not None:
+                copied = self.next_temp()
+                self.emit(f"  {copied} = load {self.llvm_type(kind)}, ptr {value}")
+                self.emit(f"  store {self.llvm_type(kind)} {copied}, ptr {target}")
             else:
                 self.emit(f"  store {self.llvm_type(kind)} {value}, ptr {target}")
         self.emit("  %sa_promise = call i64 @sa_promise_alloc(ptr %sa_frame)")

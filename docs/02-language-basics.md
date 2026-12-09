@@ -126,6 +126,7 @@ END
 | 引用传参 | `SUB bump(n AS NUM AS LONG AS REF) AS VOID` |
 | 模块别名 | `USE SYS.IO AS IO` |
 | 句柄 kind | `DIM f AS HANDLE AS FILE AS VAR` |
+| 托管句柄 | `DIM win AS MANAGED HANDLE AS DRAW_WINDOW` |
 | 实体类型 | `DIM hero AS ENTITY AS Player AS VAR` |
 | 错误容器 | `TRACEBACK ERROR AS trap` |
 | 错误别名 | `CATCH ERR_ANY AS e` |
@@ -141,6 +142,9 @@ END
 | `ERROR` | — | 错误对象，见[第 5 章](./05-errors-and-symbols.md) |
 | `ENTITY AS Name` | 实体名 | 结构体，见[第 4 章](./04-composite-types.md) |
 | `HANDLE AS Kind` | kind 名 | 名义化资源句柄，见[第 4 章](./04-composite-types.md) |
+| `MANAGED HANDLE AS Kind` | kind 名 | 作用域拥有的独占句柄，离开作用域时释放 |
+| `LIST OF T` / `MAP OF T` | 元素或值类型 | 托管的可变长容器；`MAP` 键为 `STRING`，见[标准库](./08-stdlib.md) |
+| `PROMISE OF T` | 结果类型 | 异步任务的所有权和结果，见[第 12 章](./12-async.md) |
 | `CPTR` | — | 不透明指针，见[第 6 章](./06-pointers-and-ffi.md) |
 | `PTR TO T` | 目标类型 | 类型化指针，见[第 6 章](./06-pointers-and-ffi.md) |
 | `PTR TO SUB(参数) AS T` | 函数签名 | 函数引用，`@foo()` 取得，见[第 3 章](./03-subroutines.md#函数引用callable-与-callret) |
@@ -175,7 +179,7 @@ END
 - 科学计数法：`1.5e3`、`2E-5`
 - 下划线分隔：`1_000_000`（生成 C 时去掉）
 
-形态决定类型：含小数点或 `e` 的是 `DOUBLE`，十六进制和纯整数是 `LONG`。
+形态决定类型：含小数点或 `e` 的是 `DOUBLE`，十六进制和纯整数是 64 位 `LONG`。十进制整数的前导零不改变进制，例如 `012` 表示 `12`。
 
 **字符串**：双引号或单引号包裹。转义序列：
 
@@ -219,7 +223,7 @@ END
 | 最高 | `^x` `@x` `CAST T x` | 解引用、取址、类型转换 |
 | | `**` | 幂，右结合 |
 | | 一元 `+` `-` `BNOT` | |
-| | `*` `/` `%` | 乘、除、取模 |
+| | `*` `/` `%` | 乘、除、整数取模 |
 | | `+` `-` | 加减；指针可加减整数偏移 |
 | | `SHL` `SHR` | 左移、右移 |
 | | `BAND` | 按位与 |

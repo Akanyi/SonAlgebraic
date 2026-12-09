@@ -114,4 +114,4 @@ def test_trailing_rem_comment_compiles() -> None:
 80 END
 """
     c = compile_c(source)
-    assert "sa_n = (2 * 3);" in c
+    assert "sa_n = (2LL * 3LL);" in c

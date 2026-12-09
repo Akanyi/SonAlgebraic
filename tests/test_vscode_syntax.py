@@ -24,8 +24,8 @@ def test_new_language_tokens_have_dedicated_scopes() -> None:
     for group, examples in {
         "declaration-keywords": ["ASYNC SUB", "NEW SUB", "DECLARE C", "FOR ENTITY"],
         "control-keywords": ["AWAIT", "SYNC", "CALLRET", "END IF", "ELSE IF"],
-        "type-keywords": ["PROMISE", "SUB", "FLOAT", "NET_STREAM"],
-        "modifier-keywords": ["OF", "FROM", "REF"],
+        "type-keywords": ["PROMISE", "SUB", "FLOAT", "NET_STREAM", "DRAW_WINDOW", "DRAW_TEXTURE"],
+        "modifier-keywords": ["OF", "FROM", "REF", "MANAGED"],
         "operators": ["f=", "m=", "**", "%"],
     }.items():
         pattern = re.compile(RULES[group]["match"])

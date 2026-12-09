@@ -37,9 +37,9 @@ class CoroutinesMixin(CGenBase):
     def add_cleanup(self, line: str) -> None:
         # 旧表达式接口有少量直接登记单条释放行的调用，同样转换为类型化所有权元数据。
         if self.async_frame_stack:
-            match = re.fullmatch(r"(free|sa_symbol_free|sa_callable_release)\((sa_tmp_\d+(?:_result)?)\);", line)
+            match = re.fullmatch(r"(free|sa_symbol_free|sa_callable_release|sa_promise_release)\((sa_tmp_\d+(?:_result)?)\);", line)
             if match:
-                kind = {"free": "STRING", "sa_symbol_free": "SYMBOL", "sa_callable_release": "SUB"}[match[1]]
+                kind = {"free": "STRING", "sa_symbol_free": "SYMBOL", "sa_callable_release": "SUB", "sa_promise_release": "PROMISE"}[match[1]]
                 self.async_frame_stack[-1].temp_resources[match[2]] = ast.TypeSpec(kind)
         super().add_cleanup(line)
 
@@ -64,7 +64,7 @@ class CoroutinesMixin(CGenBase):
             code = re.sub(r"\b(sa_tmp_\d+)\s*=\s*(?=\{)", lambda m: f"{m[1]} = ({fields[m[1]]})" if m[1] in fields else m[0], code)
             # 真正执行释放的位置清空指针；别名中间量没有清理登记，不进入兜底集合。
             code = re.sub(r"\b(free|sa_symbol_free|sa_callable_release)\((sa_tmp_\d+(?:_result)?(?:\.\w+)*)\);", lambda m: f"{m[0]} {m[2]} = NULL;", code)
-            code = re.sub(r"\b(sa_\w+_drop)\((sa_tmp_\d+(?:_result)?(?:\.\w+)*)\);", lambda m: f"{m[0]} {m[2]} = 0;", code)
+            code = re.sub(r"\b(sa_\w+_drop|sa_promise_release)\((sa_tmp_\d+(?:_result)?(?:\.\w+)*)\);", lambda m: f"{m[0]} {m[2]} = 0;", code)
             code = re.sub(r"\bsa_tmp_\d+(?:_result)?\b", lambda m: f"f->{m[0]}" if m[0] in fields else m[0], code)
             tokens[i] = code
         cleanup: list[str] = []
@@ -390,23 +390,36 @@ class CoroutinesMixin(CGenBase):
     def await_expr(self, expr: ast.AwaitExpr) -> str:
         ctx = self.async_frame_stack[-1]
         promise = self.expr(expr.operand)
+        promise_type = self.type_of(expr.operand)
+        self.adopt_temp_cleanup(promise, promise_type, self.cleanup_stack[-1])
         point = ctx.next_resume_point()
         # 挂起序列作为「表达式求值前奏」发出：设好子 promise 与恢复点、弹 landing、登记等待、
         # return 回调度器；恢复点标签紧随其后，下次 resume 从这里继续把结果取出来。
         self.add_prelude(f"f->base.awaited = {promise};")
+        if isinstance(expr.operand, ast.VarRef) and self.is_owned_var(expr.operand.name):
+            for line in self.moved_source_reset_lines(self.c_value(expr.operand.name), promise_type, 0):
+                self.add_prelude(line)
         self.add_prelude(f"f->base.state = {point};")
         self.add_prelude("sa_try_top--;")
         self.add_prelude("sa_coro_await(&f->base, f->base.awaited);")
         self.add_prelude("return;")
+        await_resumed = self.next_temp()
         self.add_prelude(f"sa_await_resume_{point}:;")
+        self.add_prelude(f"SaHandle {await_resumed} = f->base.awaited;")
+        self.add_prelude("f->base.awaited = 0;")
         inner = self.await_result_type(expr.operand)
-        return self._promise_take_value("f->base.awaited", inner)
+        return self._promise_take_value(await_resumed, inner)
 
     def sync_expr(self, expr: ast.SyncExpr) -> str:
         cleanup_start = len(self.cleanup_stack[-1])
         promise = self.expr(expr.operand)
+        promise_type = self.type_of(expr.operand)
+        self.adopt_temp_cleanup(promise, promise_type, self.cleanup_stack[-1])
         handle = self.next_temp()
         self.add_prelude(f"SaHandle {handle} = {promise};")
+        if isinstance(expr.operand, ast.VarRef) and self.is_owned_var(expr.operand.name):
+            for line in self.moved_source_reset_lines(self.c_value(expr.operand.name), promise_type, 0):
+                self.add_prelude(line)
         # start 已快照参数。取结果可能 longjmp，实参临时量必须在那之前释放。
         argument_cleanup = self.cleanup_stack[-1][cleanup_start:]
         del self.cleanup_stack[-1][cleanup_start:]

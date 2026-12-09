@@ -52,12 +52,14 @@ static void sa_main(void) {
 |---|---|---|
 | `NUM AS LONG` | `long long` | 不是 `long`——Windows 上 `long` 只有 32 位 |
 | `NUM AS DOUBLE` | `double` | |
-| `NUM AS FLOAT` | `float` | native 后端不支持，见 README 的当前限制 |
+| `NUM AS FLOAT` | `float` | native 使用 LLVM 的 32 位 `float`，与 C 字段布局对齐 |
 | `STRING` | `char*` | UTF-8，堆分配，由编译器登记释放 |
 | `BOOL` | `int` | |
 | `CPTR` | `void*` | |
 | `PTR TO T` | `T*` | 递归展开，`PTR TO NUM AS LONG` → `long long*` |
-| `HANDLE AS Kind` | `SaHandle`（即 `uint64_t`） | kind 只在 SA 侧检查，C 侧统一是 64 位 token |
+| `HANDLE AS Kind` / `MANAGED HANDLE AS Kind` | `SaHandle`（即 `uint64_t`） | 两者布局相同；运行时按 kind、槽位和代号校验，托管型额外生成清理代码 |
+| `LIST OF T` / `MAP OF T` | `SaHandle` | 独立于裸容器的 token，容器槽位保存元素类型的操作表 |
+| `PROMISE OF T` | `SaHandle` | 单消费者；结果存放在运行时 Promise 槽位中 |
 | `SYMBOL` | `SaSymbol`（即 `SaSymbolNode*`） | |
 | `ERROR` | `SaError` | 结构体，非指针 |
 | `ENTITY AS Name` | `SaEntity_<小写名>` | |
@@ -130,44 +132,54 @@ sa_area = (3.14159265358979323846 * pow(sa_radius, 2.0));
 
 按需注入还有一层：runtime 不是整块塞进去的，而是按程序实际用到的特性切片注入。`PRINT "hi"` 不会带上 SYMBOL 求导的代码。
 
+`SYS.DRAW` 的事件常量在编译期展开为整数。绘制调用落到 `sa_draw_*`，托管绘制句柄也会引入析构函数，两种情况都会启用绘制运行时。C 和 native 后端共用这段 C 运行时：首次创建窗口时初始化视频子系统，每个窗口持有一个渲染器，纹理从属于该窗口。取事件时运行时转换鼠标坐标并刷新一次事件快照。模块的绘制依赖传递到最终可执行文件，由构建驱动负责链接 SDL3；构建配置见 [SYS.DRAW](./08-stdlib.md#构建和运行)。
+
 ## 托管资源的清理
 
-局部 `STRING`、`SYMBOL`、`ERROR`，以及含托管字段的 `ENTITY`，在作用域结束时释放。
+局部 `STRING`、`SYMBOL`、`ERROR`、callable、托管句柄、托管容器、Promise 和含托管字段的 `ENTITY`，在作用域结束时按类型释放。
 
 非 `VOID` 的 `RETURN` 顺序是：**先算出返回值存进临时量 → 再清理本帧局部 → 最后返回**。否则返回的可能是刚被 free 掉的指针。
 
 ### RETURN 交出去的是一份独立所有权
 
-托管类型（`STRING` / `SYMBOL` / `ERROR` / 含托管字段的 `ENTITY`）的返回值，调用方拿到手就归调用方所有。返回值按来源分三种处理：
+托管返回值由调用方接管。对可复制的 `STRING` / `SYMBOL` / `ERROR` / `ENTITY`，返回值按来源分三种处理：
 
 - **本帧拥有的局部**（`DIM` 的局部、值传 `STRING` / `ENTITY` 形参，含它们的字段路径 `b.text`）：整体搬出去、原位清零——和 `m=` 一样，`sa_tmp = sa_s; sa_s = NULL;`，随后的帧清理 `free(NULL)` 无害。以前这里是 `tmp = sa_s; free(sa_s); return tmp;`，调用方拿到的是悬空指针。
 - **搬不动的**：全局、`AS REF` 形参、`f=` 借来的变量、数组元素、值传 `SYMBOL` 形参——它们的资源不归本帧，深拷贝一份（`sa_strdup` / `sa_symbol_clone` / `sa_set_error` / 逐字段拷贝）。类型必须与返回类型严格一致才会搬：`SYMBOL` SUB 里 `RETURN s`（`s` 是 `STRING`）合法，但那是拿 `s` 当变量名建树。
 - **本语句刚算出的临时量**（F-string、`STR.CONCAT`、`DERIV`、另一个 SUB 的返回值）：直接接管，把它的释放行从语句级清理表里摘掉，省一次拷贝加释放。
 
-调用方那边，SUB 的托管返回值先当**语句级临时量**登记（和内置函数的堆返回值一样）；赋值（`x = CALL f()`、`DIM x ... = f()`）、`RETURN`、`SYMBOL` 建树会把它接管走，`PRINT f()`、实参、条件、`TRY CALL f()` 丢弃的都在语句尾释放。native 后端的 `TRY CALL` 例外：丢弃值紧跟着 call 释放，因为 `try_end` 块还有 `CATCH` 分支汇入，try 块里定义的 SSA 值拖到语句尾就不支配了。
+托管句柄、托管容器、含独占字段的实体以及 Promise 的返回只能移交所有权，不能从借用或 `AS REF` 参数复制一份。
+
+调用方那边，SUB 的托管返回值先当**语句级临时量**登记（和内置函数的堆返回值一样）；赋值（`x = CALL f()`、`DIM x ... = f()`）、`RETURN`、`SYMBOL` 建树可接管，`PRINT f()`、实参、条件、`TRY CALL f()` 等语句中未被接管的值在语句尾释放。native 后端的 `TRY CALL` 例外：丢弃值紧跟着 call 释放，因为 `try_end` 块还有 `CATCH` 分支汇入，try 块里定义的 SSA 值拖到语句尾就不支配了。
 
 ### 借用与移动如何接进清理登记
 
-codegen 为每个块维护一张「本块要在块尾释放的变量」登记表（`local_resource_stack`），`DIM` 一个托管变量就登记一条；块尾、`RETURN`、异常穿透的 landing pad 都是照这张表发 `free`。[`f=` / `m=`](./02-language-basics.md#赋值复制借用移动) 就是在这张表上做文章，两侧都不深拷贝：
+C codegen 为每个块维护清理登记表 `local_resource_stack`。`DIM` 一个托管变量就登记一条；块尾、`RETURN`、异常穿透的 landing pad 都按表生成析构调用。[`f=` / `m=`](./02-language-basics.md#赋值复制借用移动) 共用这套登记，两侧都不深拷贝：
 
 - **`a m= b`**：先按类型释放 `a` 的旧值，然后 `sa_a = sa_b;`，最后把源置空——`STRING` / `SYMBOL` 写 `NULL`，`ERROR` 写空的 `SaError`，`ENTITY` 整段 `memset` 归零。**源保持登记不动**：块尾对它 `free(NULL)`、`sa_symbol_free(NULL)`、`sa_error_clear` 空结构、逐字段 `free(NULL)` 都是安全的空操作。这就是移动对控制流不敏感的原因：`IF` 里移走也不用改任何一张登记表，不管哪条路径走到块尾都对。
 - **`a f= b`**：同样先释放 `a` 的旧值（它自己的初始空串），`sa_a = sa_b;`，然后**把 `a` 从当前块的登记表里摘掉**。登记表是按语句顺序处理的：借用之前生成的 `RETURN` / landing pad 仍然会 `free(sa_a)`（那时它还持有自己的串），之后的都不会——与运行时可能走到的路径一一对应。
 
 借用目标必须与借用语句**同块 `DIM`**，这条限制直接来自「摘登记」的实现方式：登记表是静态、按块的，如果 `a` 在外层块声明、借用在 `IF` 里，摘掉的是外层块的登记，那么运行时没走这个分支的路径就把 `a` 自己的初始串漏掉了。移动没有这个问题，因为它不动登记表。
 
-协程帧里的变量走同一套：登记里存的名字本来就是 `f->sa_a`，挂起中被 drop 时的清理体也是从同一张表抓出来的。
+在 C 协程里，登记项指向 `f->sa_a` 这类帧字段；取消挂起任务时也由帧清理函数执行析构。native 直接生成相应的 IR，清理细节见下文。
+
+### 托管句柄和容器的析构
+
+两后端用 `SaHandle` 表示资源。作用域析构调用对应 kind 的 `*_drop`，保留该模块的错误文本和 `errno`；显式关闭走 `*_close_owned`，清空拥有者的槽位并返回关闭状态。容器元素和 Promise 结果中托管句柄的析构回调使用 `*_drop_value(void*)`，通过地址清空槽位并释放资源。
+
+`LIST OF T` / `MAP OF T` 分别落到共享的 `sa_vec_*` / `sa_dict_*` 运行时，每个容器保存一份 `SaValueOps` 表的指针。表记录元素大小、是否可复制，以及复制和析构函数。标量复用运行时预置表；`STRING`、`SYMBOL`、`ERROR`、callable 和托管句柄使用编译器生成的表。native 的 `BOOL` 在内部是 `i1`，进出容器时按 C 布局使用 `i32`。移动存入时运行时在成功后才清空源槽；查找后复制或取出时，调用方接管结果。借用则读取容器内部槽位，编译器在借用存续期间禁止会使该槽位失效的操作。
 
 ### 协程参数拥有独立资源
 
-`ASYNC SUB` 的启动器先把参数复制进堆上的协程帧，再加入调度队列。调用方可能在协程运行前就修改或释放原值，因此不能沿用同步 `SUB` 的借用式参数生命周期：
+`ASYNC SUB` 的启动器先把参数放进堆上的协程帧，再加入调度队列。调用方可能在协程运行前就修改或释放原值，因此需要快照可复制参数，并接管按值移交的 Promise：
 
 - `SYMBOL` 使用 `sa_symbol_clone` 递归复制整棵树；协程清理自己的副本，不释放调用方的原树。
 - `ERROR` 使用 `sa_set_error` 复制消息，保留错误码、类型、行号和 SUB 名称。
-- `STRING` 使用 `sa_strdup`，callable 使用 `sa_callable_retain`；含托管字段的 `ENTITY` 沿用现有逐字段复制规则。
+- `STRING` 使用 `sa_strdup`，callable 使用 `sa_callable_retain`；可复制的 `ENTITY` 沿用现有逐字段复制规则。
 
 正常完成、失败、未启动即 drop、挂起中取消，都要释放帧持有的参数资源。`tests/test_coroutines.py` 和 `tests/test_async_errors.py` 在 `-O0` / `-O2` 下验证副本独立性、调用方改值并释放后的跨 AWAIT 使用，以及回收路径的零净分配。ENTITY 内 SYMBOL 字段同样递归克隆和释放。
 
-协程终结时执行帧 cleanup；THROW、块尾和 RETURN 已清理的字段归零，兜底不重复释放。临时资源通过类型化登记提升到帧，接管后清空原存储，借用字段不参与拥有者清理。Promise 保存完整 `SaError`，失败取值先复制错误、释放 Promise，再向调用方重抛。详见[第 12 章](./12-async.md)。
+协程终结时执行帧 cleanup；THROW、块尾和 RETURN 已清理的字段归零，兜底不重复释放。临时资源通过类型化登记提升到帧，接管后清空原存储，借用字段不参与拥有者清理。Promise 保存完整 `SaError`，失败取值先复制错误、释放 Promise，再向调用方重抛。字符串和托管句柄结果带析构回调：结果被取走时清除回调，未取走即丢弃时调用它。裸句柄结果没有析构回调。详见[第 12 章](./12-async.md)。
 
 ### native 无栈状态机
 
@@ -212,6 +224,8 @@ codegen 为每个块维护一张「本块要在块尾释放的变量」登记表
 
 `ENTITY` 内的 `SYMBOL` 字段在 C/native 两个后端均纳入深层托管：初始化为 NULL，复制时先 `sa_symbol_clone`、再释放目标旧树，析构时递归 `sa_symbol_free`。先克隆再释放保证自赋值和同址 REF 别名安全；嵌套实体、指针解引用整体赋值、按值传参和返回都沿用这套所有权规则。含 SYMBOL 字段的实体也可使用 `f=` / `m=`，由同一套借用冻结与移动失效检查约束。
 
+实体若含托管句柄或托管容器，编译器禁止整体复制，递归生成字段析构。所有权检查区分各字段路径：关闭或移走一个字段不会使同级其它字段失效。
+
 ## 异常：setjmp 跳转与三步 THROW
 
 ### 跳转原语
@@ -232,7 +246,7 @@ typedef jmp_buf SaJmpBuf;
 ```
 
 - **MinGW 用 `__builtin_setjmp`**：MinGW 的标准 `setjmp` 走 SEH 帧展开（`_setjmpex` / `RtlUnwindEx`）。含不可归约控制流的函数（`GOTO` 跳进循环、`GOSUB` 回跳）在 `-O2` 下会让展开表损坏，直接 access violation。内建版走简单寄存器保存模型，不碰 SEH，能稳过 `-O2`。`__builtin_longjmp` 的第二参数硬性要求是 1。
-- **其余（MSVC ABI，含 `clang --target=...-msvc`）用标准 `setjmp`**：`__builtin_setjmp` 在 Windows x64 MSVC 下缓冲区和 SEH 假设不匹配，同样会 access violation；而 MSVC 的 `setjmp` 本就是 SEH-aware 的 `_setjmpex`，在自家工具链下正确且优化安全。
+- **其余目标用标准 `setjmp`**：Windows x64 的 MSVC ABI 下，`__builtin_setjmp` 的缓冲区和 SEH 假设不匹配；该目标使用其 CRT 提供的 `setjmp`。native IR 自行生成异常跳转调用，适用范围见[第 12 章](./12-async.md#126-native-后端的实现与边界)。
 
 拦截点栈是固定容量的 `SaTryFrame sa_try_stack[64]` 配 `sa_try_top` 游标，支持嵌套 `TRY`。
 

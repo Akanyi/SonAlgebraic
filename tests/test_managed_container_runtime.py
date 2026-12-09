@@ -234,6 +234,7 @@ int main(void) {
     ProbeValue value;
     probe_construct(&value, 5);
     PROBE(sa_dict_set(dict, "k", &value));
+    PROBE((uintptr_t)sa_dict_borrow(dict, "k") % _Alignof(ProbeValue) == 0);
     PROBE(probe_copies == 1);
     PROBE(probe_double_drops == 0);
 

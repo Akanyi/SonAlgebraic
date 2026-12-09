@@ -8,10 +8,11 @@ from tempfile import TemporaryDirectory
 
 from . import __version__
 from .driver.compiler import (
+    CheckedProgram,
     CompilerContext,
+    analyze_source,
     build_exe,
     build_slib,
-    check_source_diagnostics,
     compile_to_c,
     compile_to_native_ir,
     resolve_compiler_context,
@@ -55,13 +56,11 @@ def exe_suffix(target: str | None = None) -> str:
     return ".exe" if sys.platform == "win32" else ""
 
 
-def ensure_no_diagnostics(source: Path, spkgs: list[Path]) -> bool:
-    diagnostics = check_source_diagnostics(source, spkgs=spkgs)
-    if not diagnostics:
-        return True
-    source_text = source.read_text(encoding="utf-8-sig")
-    print(render_diagnostics(source, source_text, diagnostics), file=sys.stderr)
-    return False
+def _check_for_codegen(source: Path, spkgs: list[Path]) -> CheckedProgram | None:
+    checked, source_text, diagnostics = analyze_source(source, spkgs=spkgs)
+    if diagnostics:
+        print(render_diagnostics(source, source_text, diagnostics), file=sys.stderr)
+    return checked
 
 
 def _resolve_source_and_project(source_arg: Path | None) -> tuple[Path, ProjectConfig | None]:
@@ -179,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     fmt_cmd.add_argument("--renumber", type=int, default=10, metavar="STEP", help="行号步长")
     fmt_cmd.add_argument("--start", type=int, help="起始行号，默认等于 STEP")
 
-    pack_cmd = sub.add_parser("pack", help="把模块打包成 .spkg 源码包")
+    pack_cmd = sub.add_parser("pack", help="把模块打包成 .spkg 包（支持源码和预编译二进制）")
     pack_cmd.add_argument("source", nargs="?", type=Path)
     pack_cmd.add_argument("-o", "--output", type=Path)
     pack_cmd.add_argument("--module", help="覆盖包名/模块名")
@@ -187,6 +186,11 @@ def main(argv: list[str] | None = None) -> int:
     pack_cmd.add_argument("--description", default=None, help="包描述")
     pack_cmd.add_argument("--author", default=None, help="包作者")
     pack_cmd.add_argument("--license", default=None, help="包许可协议")
+    pack_cmd.add_argument("--binary", action="store_true", help="附带目标平台的静态库产物")
+    pack_cmd.add_argument("--dynamic", action="store_true", help="附带目标平台的动态库产物（DLL/SO/dylib）")
+    pack_cmd.add_argument("--no-source", action="store_true", help="仅分发预编译二进制与头文件，不附带 .sa 源码")
+    pack_cmd.add_argument("--target", help=target_help)
+    pack_cmd.add_argument("--pkg", action="append", help=pkg_help)
 
     slib_cmd = sub.add_parser("slib", help="把模块编译成 .slib 库")
     slib_cmd.add_argument("source", type=Path)
@@ -211,21 +215,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "c":
             source, ctx = _prepare_compile(args.source, target=args.target, pkgs=args.pkg)
             output = args.output or source.with_suffix(".c")
-            if not ensure_no_diagnostics(source, ctx.spkgs):
+            checked = _check_for_codegen(source, ctx.spkgs)
+            if checked is None:
                 return 1
             # 含用户模块时 compile_to_c 会把 -o 当成项目目录，真正的主 C 文件是返回值；
             # 直接 print(output) 打的是一个不存在的路径，下游脚本拿去喂 gcc 必挂。
-            print(compile_to_c(source, output, ctx.target, spkgs=ctx.spkgs))
+            print(compile_to_c(source, output, ctx.target, spkgs=ctx.spkgs, checked=checked))
             return 0
         if args.command == "check":
             source, ctx = _prepare_compile(args.source, pkgs=args.pkg)
-            diagnostics = check_source_diagnostics(source, spkgs=ctx.spkgs)
+            _, source_text, diagnostics = analyze_source(source, spkgs=ctx.spkgs)
             # --json 独占输出：走这条路的是编辑器/CI，混进 "OK" 或带下划线的文本会破坏解析
             if args.json:
                 print(diagnostics_to_json(source, diagnostics))
                 return 1 if diagnostics else 0
             if diagnostics:
-                source_text = source.read_text(encoding="utf-8-sig")
                 print(render_diagnostics(source, source_text, diagnostics), file=sys.stderr)
                 return 1
             print("OK")
@@ -233,9 +237,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "native-ir":
             source, ctx = _prepare_compile(args.source, pkgs=args.pkg)
             output = args.output or source.with_suffix(".ll")
-            if not ensure_no_diagnostics(source, ctx.spkgs):
+            checked = _check_for_codegen(source, ctx.spkgs)
+            if checked is None:
                 return 1
-            compile_to_native_ir(source, output, spkgs=ctx.spkgs)
+            compile_to_native_ir(source, output, spkgs=ctx.spkgs, checked=checked)
             print(output)
             return 0
         if args.command == "build":
@@ -246,19 +251,21 @@ def main(argv: list[str] | None = None) -> int:
                 output = ctx.project.root_dir / f"{ctx.project_name}{exe_suffix(ctx.target)}"
             else:
                 output = source.with_suffix(exe_suffix(ctx.target))
-            if not ensure_no_diagnostics(source, ctx.spkgs):
+            checked = _check_for_codegen(source, ctx.spkgs)
+            if checked is None:
                 return 1
-            result = build_exe(source, output, keep_c=not args.discard_c, target=ctx.target, spkgs=ctx.spkgs, backend=ctx.backend)
+            result = build_exe(source, output, keep_c=not args.discard_c, target=ctx.target, spkgs=ctx.spkgs, backend=ctx.backend, checked=checked)
             print(result.exe_path)
             return 0
         if args.command == "run":
             source, ctx = _prepare_compile(args.source, target=args.target, backend=args.backend, pkgs=args.pkg)
-            if not ensure_no_diagnostics(source, ctx.spkgs):
+            checked = _check_for_codegen(source, ctx.spkgs)
+            if checked is None:
                 return 1
             with TemporaryDirectory(prefix="sonalgebraic-run-") as temp:
                 exe_stem = ctx.project_name if (args.source is None and ctx.project is not None) else source.stem
                 output = Path(temp) / f"{exe_stem}{exe_suffix(ctx.target)}"
-                result = build_exe(source, output, keep_c=False, target=ctx.target, spkgs=ctx.spkgs, backend=ctx.backend)
+                result = build_exe(source, output, keep_c=False, target=ctx.target, spkgs=ctx.spkgs, backend=ctx.backend, checked=checked)
                 proc = subprocess.run([str(result.exe_path), *program_args])
                 return proc.returncode
         if args.command == "fmt":
@@ -283,6 +290,8 @@ def main(argv: list[str] | None = None) -> int:
             license_name = args.license if args.license is not None else (project.license if project is not None else "")
             default_stem = package_name or (pack_source.stem if pack_source.is_file() else pack_source.name)
             output = args.output or Path(f"{default_stem}.spkg")
+            cli_spkgs = [Path(p) for p in args.pkg] if args.pkg else []
+            ctx = resolve_compiler_context(pack_source, target=args.target, spkgs=cli_spkgs, project=project)
             pack_spkg(
                 pack_source,
                 output,
@@ -291,6 +300,11 @@ def main(argv: list[str] | None = None) -> int:
                 description=description,
                 author=author,
                 license=license_name,
+                binary=args.binary,
+                dynamic=args.dynamic,
+                target=ctx.target,
+                include_source=not args.no_source,
+                spkgs=ctx.spkgs,
             )
             print(output)
             return 0

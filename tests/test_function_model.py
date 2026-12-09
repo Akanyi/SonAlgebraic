@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -212,7 +213,7 @@ _FFI_SOURCE = _main(
 def test_ffi_passes_function_refs_through_void_star() -> None:
     c_text = compile_user_c(_FFI_SOURCE)
     # 转换点只有一处：实参 (void*)，REF 实参 (void*)&，C 返回值擦回 SaSubFn
-    assert "cb_apply((void*)(((SaSubFn)sa_add1)), 10)" in c_text
+    assert "cb_apply((void*)(((SaSubFn)sa_add1)), 10LL)" in c_text
     assert "cb_set((void*)&(sa_fp))" in c_text
     assert "((SaSubFn)cb_get_triple())" in c_text
     assert "sa_fp = ((SaSubFn)cb_triple);" in c_text
@@ -254,9 +255,11 @@ def test_codegen_shapes() -> None:
         "550 PRINT h(2)"
     ))
     assert "SaSubFn sa_fp = NULL;" in c_text
-    assert "((long long (*)(long long))sa_sub_check(sa_fp, 530, \"main\"))(1)" in c_text
     assert "SaCallable* sa_h = sa_callable_new(sa_fp);" in c_text
-    assert "((long long (*)(long long))sa_callable_fn(sa_h, 550, \"main\"))(2)" in c_text
+    for getter, name, line, argument in (("sa_sub_check", "sa_fp", 530, 1), ("sa_callable_fn", "sa_h", 550, 2)):
+        pointer = re.search(rf'SaSubFn (\w+) = {getter}\({name}, {line}, "main"\);', c_text)
+        assert pointer is not None
+        assert f"((long long (*)(long long)){pointer[1]})({argument}LL)" in c_text[pointer.end():]
     assert "sa_callable_release(sa_h);" in c_text
 
 

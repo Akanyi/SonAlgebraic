@@ -12,6 +12,7 @@ class ArgumentEffect(str, Enum):
     MUTATE = 'mutate'
     CONSUME = 'consume'
     CAPTURE = 'capture'
+    MOVE = 'move'
 
 
 @dataclass(frozen=True)
@@ -27,12 +28,15 @@ R = ArgumentEffect.READ
 W = ArgumentEffect.MUTATE
 C = ArgumentEffect.CONSUME
 P = ArgumentEffect.CAPTURE
+M = ArgumentEffect.MOVE
 
 # 不列出的 API 不接受托管 HANDLE，不能因为它曾接受裸整数就偷偷放行。
 _EFFECTS = {
     ('SYS.FILE', 'OPEN'): BuiltinEffect(fresh_handle='FILE'),
     ('SYS.FILE', 'READ'): BuiltinEffect((W, R)),
     ('SYS.FILE', 'WRITE'): BuiltinEffect((W, R)),
+    ('SYS.FILE', 'READ_BUFFER'): BuiltinEffect((W, W, R, R)),
+    ('SYS.FILE', 'WRITE_BUFFER'): BuiltinEffect((W, R, R, R)),
     ('SYS.FILE', 'SEEK'): BuiltinEffect((W, R, R)),
     ('SYS.FILE', 'TELL'): BuiltinEffect((R,)),
     # SIZE 临时 seek 到文件尾再恢复，会触发读写切换和刷新，不是纯只读观察。
@@ -62,6 +66,7 @@ _EFFECTS = {
     ('SYS.NET', 'STREAM_SEND_BUFFER'): BuiltinEffect((W, R, R, R)),
     ('SYS.NET', 'STREAM_RECV_BUFFER'): BuiltinEffect((W, R), fresh_handle='BUFFER'),
     ('SYS.NET', 'STREAM_CLOSE'): BuiltinEffect((C,)),
+    ('SYS.NET', 'STREAM_LOCAL_PORT'): BuiltinEffect((R,)),
     ('SYS.NET', 'UDP_OPEN'): BuiltinEffect(fresh_handle='UDP_SOCKET'),
     ('SYS.NET', 'UDP_BIND'): BuiltinEffect((W, R, R)),
     ('SYS.NET', 'UDP_CONNECT'): BuiltinEffect((W, R, R)),
@@ -85,9 +90,21 @@ _EFFECTS = {
     ('SYS.GUI', 'LABEL'): BuiltinEffect((W,)),
     ('SYS.GUI', 'TEXTBOX'): BuiltinEffect((W,)),
     ('SYS.GUI', 'CLOSE'): BuiltinEffect((C,)),
-    # 托管容器。这些条目只在首参真的是托管容器时起作用——旧 `HANDLE AS LIST` 走的是手动
-    # 管理那条路，查 effect 的两个地方都先过 is_managed_resource。
-    # 元素的复制与移动由容器操作本身检查；这里记录首参容器的读写影响。
+    ('SYS.DRAW', 'WINDOW'): BuiltinEffect(fresh_handle='DRAW_WINDOW'),
+    ('SYS.DRAW', 'LOAD_TEXTURE'): BuiltinEffect((W, R), fresh_handle='DRAW_TEXTURE'),
+    ('SYS.DRAW', 'CLOSE'): BuiltinEffect((C,)),
+    ('SYS.DRAW', 'CLOSE_TEXTURE'): BuiltinEffect((C,)),
+    ('SYS.DRAW', 'BLIT'): BuiltinEffect((W, R)),
+    ('SYS.DRAW', 'BLIT_REGION'): BuiltinEffect((W, R)),
+    **{('SYS.DRAW', member): BuiltinEffect((R,)) for member in (
+        'WINDOW_ID', 'OUTPUT_WIDTH', 'OUTPUT_HEIGHT', 'TEXTURE_WIDTH', 'TEXTURE_HEIGHT',
+    )},
+    **{('SYS.DRAW', member): BuiltinEffect((W,)) for member in (
+        'SET_TITLE', 'SET_FULLSCREEN', 'SET_LOGICAL_SIZE', 'SET_VSYNC', 'CLEAR', 'PRESENT',
+        'LINE', 'RECT', 'FILL_RECT', 'FILL_TRIANGLE', 'FILL_CIRCLE', 'SET_CLIP', 'RESET_CLIP', 'TEXT_INPUT',
+    )},
+    # 托管容器的读写与资源元素的移动。旧 `HANDLE AS LIST` / `HANDLE AS MAP` 仍手动管理。
+    ('SYS.MAP', 'KEYS'): BuiltinEffect((R,)),
     **{(module, member): effect
        for module in ('SYS.LIST', 'SYS.MAP')
        for member, effect in (('LENGTH', BuiltinEffect((R,))),
@@ -95,11 +112,11 @@ _EFFECTS = {
                               ('GET', BuiltinEffect((R,))),
                               ('BORROW', BuiltinEffect((R,))),
                               ('PUSH', BuiltinEffect((W,))),
-                              ('PUSH_MOVE', BuiltinEffect((W,))),
+                               ('PUSH_MOVE', BuiltinEffect((W, M))),
                               ('INSERT', BuiltinEffect((W,))),
-                              ('INSERT_MOVE', BuiltinEffect((W,))),
+                               ('INSERT_MOVE', BuiltinEffect((W, R, M))),
                               ('SET', BuiltinEffect((W,))),
-                              ('SET_MOVE', BuiltinEffect((W,))),
+                               ('SET_MOVE', BuiltinEffect((W, R, M))),
                               ('TAKE', BuiltinEffect((W,))),
                               ('CLEAR', BuiltinEffect((W,))),
                               ('REMOVE', BuiltinEffect((W,))),

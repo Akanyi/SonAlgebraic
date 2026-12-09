@@ -794,8 +794,8 @@ def test_promise_call_starts_coroutine_and_awaits_variable() -> None:
     这两条合起来就是 join 式并发的地基：先 start 多个协程铺开，再逐个 AWAIT 收割。
     """
     c = compile_c(_JOIN_SOURCE)
-    assert "sa_work_start(10)" in c and "sa_work_start(20)" in c  # 两个协程各自启动
-    assert "f->base.awaited = f->sa_p1" in c                      # AWAIT 的是 promise 变量本身
+    assert "sa_work_start(10LL)" in c and "sa_work_start(20LL)" in c  # 两个协程各自启动
+    assert "f->base.awaited = f->sa_p1" in c                          # AWAIT 的是 promise 变量本身
     assert "f->base.awaited = f->sa_p2" in c
 
 

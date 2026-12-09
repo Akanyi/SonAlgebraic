@@ -1,7 +1,7 @@
 """反向 FFI 测试：C 程序作为消费方，调用 SonAlgebraic 编译出的动态库。
 
 验证链路：mathffi.sa -> C11 -> DLL(+import lib) -> 外部 C 程序 #include 头 + 链接调用。
-需要 gcc（MinGW），缺失时整个模块被 skip。
+使用与包目标相同的 MinGW 或 Zig C 工具链。
 """
 from __future__ import annotations
 
@@ -14,18 +14,25 @@ import subprocess
 
 import pytest
 
-from conftest import requires_gcc, requires_windows
+from conftest import requires_windows
 from sonalgebraic.backend.c_runtime import RUNTIME_HEADER
+from sonalgebraic.core.errors import SonCompileError
 from sonalgebraic.packaging.slib import build_slib
+from sonalgebraic.packaging.toolchain import dynamic_compiler_cmd, host_target
 
 # 整个文件断言的是 Windows 的反向 FFI 产物：manifest 里的 import_lib、随 exe
 # 落地的 .dll。POSIX 的动态库没有 import lib 这个概念，测不了同一件事。
-pytestmark = [pytest.mark.ffi, requires_gcc, requires_windows]
+pytestmark = [pytest.mark.ffi, requires_windows]
 
 FFI_DIR = Path(__file__).resolve().parent / "ffi_c"
 
 
 def test_c_consumer_calls_sa_dynamic_library() -> None:
+    try:
+        compiler = dynamic_compiler_cmd(host_target())
+    except SonCompileError as exc:
+        pytest.skip(str(exc))
+
     with TemporaryDirectory(prefix="sonalgebraic-ffi-") as temp:
         work = Path(temp)
 
@@ -48,24 +55,25 @@ def test_c_consumer_calls_sa_dynamic_library() -> None:
         import_lib = work / archive_info["import_lib"]
         assert dll.exists() and import_lib.exists()
 
-        # 5. gcc 编译 C 测试，链接 import lib
+        # 5. 用打包时的工具链编译 C 测试，链接 import lib
+        assert target == host_target()
         exe = work / "test_ffi.exe"
         result = subprocess.run(
             [
-                "gcc", "-std=c11", "-O2",
+                *compiler, "-std=c11", "-O2",
                 f"-I{work / 'include'}",
                 str(FFI_DIR / "test_ffi.c"),
                 str(import_lib),
                 "-o", str(exe),
             ],
-            text=True, capture_output=True,
+            text=True, capture_output=True, timeout=120,
         )
-        assert result.returncode == 0, f"gcc 编译失败:\n{result.stdout}\n{result.stderr}"
+        assert result.returncode == 0, f"C FFI 探针编译失败:\n{result.stdout}\n{result.stderr}"
 
         # 6. DLL 必须与 exe 同目录才能在运行时加载
         shutil.copy(dll, exe.parent / dll.name)
 
         # 7. 运行，C 端所有断言通过则退出码为 0
-        run = subprocess.run([str(exe)], text=True, capture_output=True)
+        run = subprocess.run([str(exe)], text=True, capture_output=True, timeout=30)
         assert run.returncode == 0, f"C 测试失败:\n{run.stdout}\n{run.stderr}"
         assert "ALL FFI CHECKS PASSED" in run.stdout

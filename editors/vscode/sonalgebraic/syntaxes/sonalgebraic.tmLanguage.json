@@ -86,11 +86,11 @@
       "name": "keyword.control.sonalgebraic"
     },
     "type-keywords": {
-      "match": "\\b(PROMISE|NUM|STRING|BOOL|ERROR|SYMBOL|HANDLE|CPTR|PTR|SUB|VOID|LONG|DOUBLE|FLOAT|LIST|STR_LIST|MAP|STR_MAP|BUFFER|FILE|NET_STREAM|TCP_LISTENER|UDP_SOCKET)\\b",
+      "match": "\\b(PROMISE|NUM|STRING|BOOL|ERROR|SYMBOL|HANDLE|CPTR|PTR|SUB|VOID|LONG|DOUBLE|FLOAT|LIST|STR_LIST|MAP|STR_MAP|BUFFER|FILE|NET_STREAM|TCP_LISTENER|UDP_SOCKET|WINDOW|WIDGET|DRAW_WINDOW|DRAW_TEXTURE)\\b",
       "name": "support.type.sonalgebraic"
     },
     "modifier-keywords": {
-      "match": "\\b(AS|VAR|REF|PUBLIC|PRIVATE|FROM|OF)\\b",
+      "match": "\\b(AS|VAR|REF|PUBLIC|PRIVATE|FROM|OF|MANAGED)\\b",
       "name": "storage.modifier.sonalgebraic"
     },
     "operator-keywords": {

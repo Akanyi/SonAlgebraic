@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from ...analysis.resource_traits import container_new_function
-from ...analysis.typesys import is_cptr, is_error, is_handle, is_ptr, is_string, is_sub_ptr, is_symbol, resolve_builtin_const
+from ...analysis.typesys import is_bool, is_cptr, is_error, is_handle, is_managed_container, is_numeric, is_promise, is_ptr, is_string, is_sub_ptr, is_symbol, resolve_builtin_const
 from ...core import ast
 from ...core.errors import SonCompileError
 from .base import c_number, c_string, CGenBase
@@ -11,13 +11,22 @@ from .base import c_number, c_string, CGenBase
 class ExprsMixin(CGenBase):
     """表达式发射：字面量、变量、运算、调用分发、f-string、SYMBOL 树构建。"""
 
-    def expr_with_prelude(self, expr: ast.Expr) -> tuple[list[str], str, list[str]]:
+    def expr_with_prelude(self, expr: ast.Expr, target_type: ast.TypeSpec | None = None) -> tuple[list[str], str, list[str]]:
         self.prelude_stack.append([])
         self.cleanup_stack.append([])
         value = self.expr(expr)
+        if target_type is not None and is_bool(target_type):
+            value = self.bool_value(expr, value)
         prelude = self.prelude_stack.pop()
         cleanup = self.cleanup_stack.pop()
         return prelude, value, cleanup
+
+    def bool_value(self, expr: ast.Expr, value: str) -> str:
+        # 数值先判零，再写入 BOOL 的 int 槽位，避免小数或宽整数先被截断。
+        source_type = self.type_of(expr)
+        if is_numeric(source_type) and source_type.array_size is None:
+            return f"(({value}) != 0)"
+        return value
 
     def expr(self, expr: ast.Expr | None) -> str:
         if expr is None:
@@ -38,19 +47,29 @@ class ExprsMixin(CGenBase):
                 return builtin[1]
             enum_value = self.checked.enum_members.get(expr.name.lower())
             if enum_value is not None:
-                return str(enum_value)
+                return f"{enum_value}LL"
             external_const = self.external_const_c_name(expr.name)
             if external_const is not None:
                 return external_const
             return self.c_value(expr.name)
         if isinstance(expr, ast.Unary):
-            return f"({self.c_unary_op(expr.op)}{self.expr(expr.expr)})"
+            if expr.op == "-" and isinstance(expr.expr, ast.NumberLiteral) and self.type_of(expr.expr).subtype == "LONG":
+                raw = expr.expr.value.replace("_", "").lower()
+                if raw.lstrip("0") == "9223372036854775808" or raw == "0x8000000000000000":
+                    return "(-9223372036854775807LL - 1)"
+            value = self.expr(expr.expr)
+            if expr.op == "BNOT" and self.type_of(expr.expr).name == "BOOL":
+                value = f"(long long)({value})"
+            return f"({self.c_unary_op(expr.op)}{value})"
         if isinstance(expr, ast.Deref):
             return f"(*{self.expr(expr.expr)})"
         if isinstance(expr, ast.AddressOf):
             return f"(&{self.c_value(expr.expr.name)})"
         if isinstance(expr, ast.Cast):
-            return f"({self.c_type(expr.type_spec)})({self.expr(expr.expr)})"
+            value = self.expr(expr.expr)
+            if is_bool(expr.type_spec):
+                value = self.bool_value(expr.expr, value)
+            return f"({self.c_type(expr.type_spec)})({value})"
         if isinstance(expr, ast.NewContainer):
             return self.new_container(expr)
         if isinstance(expr, ast.Binary):
@@ -68,7 +87,7 @@ class ExprsMixin(CGenBase):
         raise SonCompileError("未知表达式类型", expr.line_no)
 
     def new_container(self, expr: ast.NewContainer) -> str:
-        """`NEW LIST OF T` → `sa_vec_new(&ops)`。
+        """托管容器构造返回拥有值，例如 `NEW LIST OF T` → `sa_vec_new(&ops)`。
 
         ops 表随构造存进容器自己身上，之后每次搬运元素都查它——所以元素类型必须在这里
         就定下来，这也是 NewContainer 把类型写死在节点里的原因。
@@ -76,7 +95,8 @@ class ExprsMixin(CGenBase):
         element = expr.type_spec.inner
         if element is None:
             raise SonCompileError(f"{expr.type_spec.name} 缺少元素类型", expr.line_no)
-        return f"{container_new_function(expr.type_spec)}({self.value_ops_ref(element)})"
+        call = f"{container_new_function(expr.type_spec)}({self.value_ops_ref(element)})"
+        return self.owned_call_result(call, expr.type_spec)
 
     def sub_ref_value(self, expr: ast.SubRef) -> str:
         """@name() 的 C 值：被引用函数的地址擦成 SaSubFn。解析顺序与语义层 sub_ref_type 一致；
@@ -113,10 +133,14 @@ class ExprsMixin(CGenBase):
         }.get(expr.op, expr.op)
         left_type = self.type_of(expr.left)
         right_type = self.type_of(expr.right)
+        if expr.op in {"SHL", "SHR"} and left_type.name == "BOOL":
+            return f"((long long)({self.expr(expr.left)}) {op} {self.expr(expr.right)})"
         if expr.op in {"=", "==", "!=", "<>"} and is_string(left_type) and is_string(right_type):
             cmp = f"(strcmp({self.expr(expr.left)}, {self.expr(expr.right)}) == 0)"
             return cmp if op == "==" else f"(!{cmp})"
-        if expr.op in {"=", "==", "!=", "<>"} and (is_handle(left_type) or is_handle(right_type)):
+        if expr.op in {"=", "==", "!=", "<>"} and any(
+            is_handle(kind) or is_managed_container(kind) for kind in (left_type, right_type)
+        ):
             left = "0" if isinstance(expr.left, ast.NullLiteral) else self.expr(expr.left)
             right = "0" if isinstance(expr.right, ast.NullLiteral) else self.expr(expr.right)
             return f"({left} {op} {right})"
@@ -148,6 +172,8 @@ class ExprsMixin(CGenBase):
             self.add_prelude(f"char* {temp} = sa_to_string_double({self.expr(expr.args[0])});")
             self.add_cleanup(f"free({temp});")
             return temp
+        if self.is_math_function(expr.name, "SQRT"):
+            return f"sqrt({self.expr(expr.args[0])})"
         if self.is_math_function(expr.name, "POW"):
             self.require_arg_count(expr, 2)
             if is_symbol(self.type_of(expr)):
@@ -186,6 +212,9 @@ class ExprsMixin(CGenBase):
         gui_call = self.gui_function_call(expr)
         if gui_call is not None:
             return gui_call
+        draw_call = self.draw_function_call(expr)
+        if draw_call is not None:
+            return draw_call
         c_func = self.resolve_c_func(expr.name)
         if c_func is not None:
             prelude, args, cleanup = self.c_call_args_with_prelude(c_func, expr.args)
@@ -200,12 +229,16 @@ class ExprsMixin(CGenBase):
         sub = self.checked.subs.get(expr.name.lower()) or self.resolve_external_sub(expr.name)
         if sub is not None:
             prelude, args, cleanup = self.call_args_with_prelude(expr.name, expr.args)
+            self.adopt_promise_call_args(sub.params, args, cleanup)
             for line in prelude:
                 self.add_prelude(line)
             for line in cleanup:
                 self.add_cleanup(line)
             if sub.is_async:
-                return f"{self.call_c_name(expr.name)}_start({', '.join(args)})"
+                return self.owned_call_result(
+                    f"{self.call_c_name(expr.name)}_start({', '.join(args)})",
+                    ast.TypeSpec("PROMISE", inner=sub.return_type),
+                )
             return self.owned_call_result(f"{self.call_c_name(expr.name)}({', '.join(args)})", sub.return_type)
         indirect = self.callable_call(expr.name, expr.args, expr.line_no)
         if indirect is not None:
@@ -218,11 +251,11 @@ class ExprsMixin(CGenBase):
         raise SonCompileError(f"未知内置函数: {expr.name}", expr.line_no)
 
     def owned_call_result(self, call: str, return_type: ast.TypeSpec) -> str:
-        """SUB 返回的 STRING / SYMBOL / 含托管字段的 ENTITY 是调用方独占的堆资源（被调方 RETURN 时已
-        移出或拷了一份）：落到临时量并登记释放，语句结束时 free。要接管的消费者（STRING / ENTITY 赋值、
+        """SUB 返回的 STRING / SYMBOL / PROMISE / 含托管字段的 ENTITY 是调用方独占的资源（被调方 RETURN 时已
+        移出或拷了一份）：落到临时量并登记释放，语句结束时 free/release。要接管的消费者（赋值、AWAIT/SYNC、
         RETURN、SYMBOL 建树）用 adopt_temp_cleanup 把释放行摘走就行，不必再拷。裸着返回调用文本的话，
-        PRINT wrap() 这类用法会把返回值直接漏掉，entity_copy_lines 逐字段展开还会把调用重复执行好几遍。"""
-        managed = self.type_has_managed_resources(return_type)
+        丢弃返回值的调用会把返回值直接漏掉，entity_copy_lines 逐字段展开还会把调用重复执行好几遍。"""
+        managed = self.type_has_managed_resources(return_type) or is_promise(return_type)
         pending = [line for group in reversed(self.cleanup_stack) for line in reversed(group)]
         if pending and not self.async_frame_stack:
             # 语句外层的落地垫负责局部变量；这里只清当前表达式已经生成的临时资源。
@@ -289,7 +322,7 @@ class ExprsMixin(CGenBase):
 
     def symbol_expr(self, expr: ast.Expr) -> str:
         if isinstance(expr, ast.NumberLiteral):
-            return f"sa_symbol_const({c_string(expr.value)})"
+            return f"sa_symbol_const({c_string(expr.value.replace('_', ''))})"
         if isinstance(expr, ast.StringLiteral):
             return f"sa_symbol_const({c_string(expr.value)})"
         if isinstance(expr, ast.VarRef):

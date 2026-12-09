@@ -34,10 +34,12 @@ MAP_HANDLE = ast.TypeSpec("HANDLE", "MAP")
 STR_MAP_HANDLE = ast.TypeSpec("HANDLE", "STR_MAP")
 GUI_WINDOW_HANDLE = ast.TypeSpec("HANDLE", "WINDOW")
 GUI_WIDGET_HANDLE = ast.TypeSpec("HANDLE", "WIDGET")
+DRAW_WINDOW_HANDLE = ast.TypeSpec("HANDLE", "DRAW_WINDOW")
+DRAW_TEXTURE_HANDLE = ast.TypeSpec("HANDLE", "DRAW_TEXTURE")
 # NULL 字面量的占位类型，可赋给任意指针/CPTR
 NULLT = ast.TypeSpec("NULLT")
 
-BUILTIN_MODULES = {"SYS.MATH", "SYS.IO", "SYS.STRING", "SYS.NET", "SYS.FILE", "SYS.DESKTOP", "SYS.BINARY", "SYS.LIST", "SYS.MAP", "SYS.GUI", "SYS.LINT"}
+BUILTIN_MODULES = {"SYS.MATH", "SYS.IO", "SYS.STRING", "SYS.NET", "SYS.FILE", "SYS.DESKTOP", "SYS.BINARY", "SYS.LIST", "SYS.MAP", "SYS.GUI", "SYS.DRAW", "SYS.LINT"}
 RUNTIME_FEATURE_MODULES = {
     "SYS.NET": "net",
     "SYS.FILE": "file",
@@ -57,44 +59,22 @@ def runtime_features_for_uses(uses: dict[str, str]) -> set[str]:
     return features
 
 
-def managed_container_elements(program: ast.Program) -> list[ast.TypeSpec]:
-    """程序里出现的每个托管容器的元素类型，按规范描述去重并定序。
-
-    必须在发射任何用到 ops 表的代码之前一次算全：元素操作表是 `static const`，C 要求
-    它定义在使用之前，而 const 对象没法先声明后定义。所以不能边发射边登记。
-
-    走整棵 AST 的 dataclass 字段而不是只扫声明：容器类型还会出现在参数、返回类型、
-    ENTITY 字段和 `NEW LIST OF T` 节点上，漏掉任何一处就是少一张表、链接期才报错。
-    `TypeSpec.inner` 本身是字段，所以嵌套容器的内层元素顺带就收齐了。
-
-    只认 AST 里写出来的类型。等内置函数能返回容器（`MAP.KEYS` 产出 LIST OF STRING），
-    「推导出来但没写进声明」的元素类型也得算进来，那时这里要连内置返回类型一起走。
-    """
-    found: dict[str, ast.TypeSpec] = {}
-
-    def visit(value: object) -> None:
-        if isinstance(value, ast.TypeSpec) and value.name in {"LIST", "MAP"} and value.managed and value.inner is not None:
-            found.setdefault(describe_type(value.inner), value.inner)
-        if is_dataclass(value):
-            for item in fields(value):
-                visit(getattr(value, item.name))
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                visit(item)
-
-    visit(program)
-    return [found[key] for key in sorted(found)]
-
-
 def runtime_features_for_program(program: ast.Program, uses: dict[str, str]) -> set[str]:
     features = runtime_features_for_uses(uses)
     net_aliases = {alias for alias, module in uses.items() if module == "SYS.NET"}
+    file_aliases = {alias for alias, module in uses.items() if module == "SYS.FILE"}
 
     def visit(value: object) -> None:
         if isinstance(value, ast.TypeSpec) and value.managed:
             features.update(resource_traits(value, {}, {}).features)
         if isinstance(value, ast.CallExpr):
             split = split_module_member(value.name)
+            if split and uses.get(split[0]) == "SYS.DRAW":
+                features.add("draw")
+            if split and split[1].upper() == "LAST_ERROR_MANAGED" and uses.get(split[0]) in {"SYS.LIST", "SYS.MAP"}:
+                features.add("container")
+            if split and split[0] in file_aliases and split[1].upper() in {"READ_BUFFER", "WRITE_BUFFER"}:
+                features.add("binary")
             if split and split[0] in net_aliases:
                 member = split[1].upper()
                 if member == "TLS_CONNECT":
@@ -352,7 +332,11 @@ def type_of(
             return external_const
         return resolve_path_type(expr.name, symbols, entities, expr.line_no)
     if isinstance(expr, ast.Unary):
-        return BOOL if expr.op == "NOT" else type_of(expr.expr, symbols, subs, entities, uses, external_modules, c_funcs)
+        if expr.op == "NOT":
+            return BOOL
+        if expr.op == "BNOT":
+            return LONG
+        return type_of(expr.expr, symbols, subs, entities, uses, external_modules, c_funcs)
     if isinstance(expr, ast.Deref):
         ptr_type = type_of(expr.expr, symbols, subs, entities, uses, external_modules, c_funcs)
         if is_sub_ptr(ptr_type):
@@ -413,6 +397,8 @@ def type_of(
             return SYMBOL
         if name == "EVAL":
             return DOUBLE
+        if is_math_function(expr.name, "SQRT", uses):
+            return DOUBLE
         if is_math_function(expr.name, "POW", uses):
             if len(expr.args) == 2:
                 left = type_of(expr.args[0], symbols, subs, entities, uses, external_modules, c_funcs)
@@ -447,6 +433,9 @@ def type_of(
         gui_fn = resolve_gui_function(expr.name, uses)
         if gui_fn is not None:
             return gui_fn[1]
+        draw_fn = resolve_draw_function(expr.name, uses)
+        if draw_fn is not None:
+            return draw_fn[1]
         c_func = resolve_c_func(expr.name, c_funcs)
         if c_func is not None:
             return c_func.return_type
@@ -576,7 +565,7 @@ def resolve_external_const_type(name: str, external_modules: dict[str, ModuleExp
     if module is None:
         return None
     const = module.consts.get(member.lower())
-    return const.type_spec if const is not None else None
+    return const.type_spec if const is not None and const.visibility == "PUBLIC" else None
 
 
 def is_math_const(name: str, uses: dict[str, str]) -> bool:
@@ -599,6 +588,19 @@ BUILTIN_CONSTS: dict[str, dict[str, tuple[ast.TypeSpec, str]]] = {
         "TAB": (STRING, '"\\t"'),
         "CR": (STRING, '"\\r"'),
         "EMPTY": (STRING, '""'),
+    },
+    "SYS.DRAW": {
+        "EVENT_QUIT": (LONG, "1"),
+        "EVENT_CLOSE": (LONG, "2"),
+        "EVENT_RESIZE": (LONG, "3"),
+        "EVENT_REDRAW": (LONG, "4"),
+        "EVENT_KEY_DOWN": (LONG, "5"),
+        "EVENT_KEY_UP": (LONG, "6"),
+        "EVENT_MOUSE_MOVE": (LONG, "7"),
+        "EVENT_MOUSE_DOWN": (LONG, "8"),
+        "EVENT_MOUSE_UP": (LONG, "9"),
+        "EVENT_MOUSE_WHEEL": (LONG, "10"),
+        "EVENT_TEXT_INPUT": (LONG, "11"),
     },
 }
 
@@ -628,6 +630,7 @@ STRING_FUNCTIONS: dict[str, tuple[list[ast.TypeSpec], ast.TypeSpec]] = {
     "FIND": ([STRING, STRING], LONG),
     "UPPER": ([STRING], STRING),
     "LOWER": ([STRING], STRING),
+    "TRIM": ([STRING], STRING),
     "REPLACE": ([STRING, STRING, STRING], STRING),
 }
 
@@ -656,6 +659,7 @@ NET_FUNCTIONS: dict[str, tuple[list[ast.TypeSpec], ast.TypeSpec]] = {
     "STREAM_SEND_BUFFER": ([NET_STREAM_HANDLE, BUFFER_HANDLE, LONG, LONG], LONG),
     "STREAM_RECV_BUFFER": ([NET_STREAM_HANDLE, LONG], BUFFER_HANDLE),
     "STREAM_CLOSE": ([NET_STREAM_HANDLE], BOOL),
+    "STREAM_LOCAL_PORT": ([NET_STREAM_HANDLE], LONG),
     "UDP_OPEN": ([], UDP_SOCKET_HANDLE),
     "UDP_BIND": ([UDP_SOCKET_HANDLE, STRING, LONG], BOOL),
     "UDP_CONNECT": ([UDP_SOCKET_HANDLE, STRING, LONG], BOOL),
@@ -687,6 +691,8 @@ FILE_FUNCTIONS: dict[str, tuple[list[ast.TypeSpec], ast.TypeSpec]] = {
     "OPEN": ([STRING, STRING], FILE_HANDLE),
     "READ": ([FILE_HANDLE, LONG], STRING),
     "WRITE": ([FILE_HANDLE, STRING], LONG),
+    "READ_BUFFER": ([FILE_HANDLE, BUFFER_HANDLE, LONG, LONG], LONG),
+    "WRITE_BUFFER": ([FILE_HANDLE, BUFFER_HANDLE, LONG, LONG], LONG),
     "SEEK": ([FILE_HANDLE, LONG, STRING], BOOL),
     "TELL": ([FILE_HANDLE], LONG),
     "SIZE": ([FILE_HANDLE], LONG),
@@ -814,6 +820,7 @@ LIST_FUNCTIONS: dict[str, tuple[list[ast.TypeSpec], ast.TypeSpec]] = {
     "CLOSE_STR": ([STR_LIST_HANDLE], BOOL),
     "JOIN_STR": ([STR_LIST_HANDLE, STRING], STRING),
     "LAST_ERROR": ([], STRING),
+    "LAST_ERROR_MANAGED": ([], STRING),
 }
 
 
@@ -849,6 +856,7 @@ MAP_FUNCTIONS: dict[str, tuple[list[ast.TypeSpec], ast.TypeSpec]] = {
     "CLEAR_STR": ([STR_MAP_HANDLE], BOOL),
     "CLOSE_STR": ([STR_MAP_HANDLE], BOOL),
     "LAST_ERROR": ([], STRING),
+    "LAST_ERROR_MANAGED": ([], STRING),
 }
 
 
@@ -904,11 +912,6 @@ MANAGED_MAP_MEMBERS: dict[str, tuple[list[ast.TypeSpec], ast.TypeSpec]] = {
 
 _MANAGED_CONTAINER_MEMBERS = {"LIST": MANAGED_LIST_MEMBERS, "MAP": MANAGED_MAP_MEMBERS}
 
-# KEYS 牵连两处别的改动，所以签名在表里但调用先挡住：key 列表的元素 ops 表在用户源码里
-# 没有对应的类型声明，要连 managed_container_elements 一起改；而旧裸句柄那条「LIST/MAP
-# 返回值必须显式 CLOSE」的守卫按静态表把它判成裸句柄返回值，也得一并放行。
-_DEFERRED_CONTAINER_MEMBERS = {"KEYS"}
-
 
 def container_signature(member: str, container: ast.TypeSpec) -> tuple[list[ast.TypeSpec], ast.TypeSpec] | None:
     """把成员签名里的占位换成实际的容器类型和元素类型。"""
@@ -962,19 +965,18 @@ def resolve_managed_container_function(
     if split is None:
         return None
     module = uses.get(split[0])
-    if module not in {"SYS.LIST", "SYS.MAP"}:
+    member = split[1].upper()
+    if module not in {"SYS.LIST", "SYS.MAP"} or member == "LAST_ERROR_MANAGED":
         return None
     container = managed_container_argument(expr, symbols, entities)
     if container is None or module != f"SYS.{container.name}":
         return None
-    signature = container_signature(split[1], container)
+    signature = container_signature(member, container)
     if signature is None:
         # 走到这儿说明模块和容器都对上了，只是成员名不在新表里。不能静默落回旧表——
         # 那会报成「LIST_HANDLE 与 LIST OF STRING 不能隐式互转」，把人引向一个
         # 根本不该用的旧句柄类型。
-        raise SonCompileError(f"{describe_type(container)} 没有 {split[1].upper()} 操作", expr.line_no)
-    if split[1].upper() in _DEFERRED_CONTAINER_MEMBERS:
-        raise SonCompileError(f"{describe_type(container)} 的 {split[1].upper()} 还没接入", expr.line_no)
+        raise SonCompileError(f"{describe_type(container)} 没有 {member} 操作", expr.line_no)
     return signature
 
 
@@ -1010,3 +1012,51 @@ def resolve_gui_function(name: str, uses: dict[str, str]) -> tuple[list[ast.Type
     if uses.get(alias) != "SYS.GUI":
         return None
     return GUI_FUNCTIONS.get(member.upper())
+
+
+DRAW_FUNCTIONS: dict[str, tuple[list[ast.TypeSpec], ast.TypeSpec]] = {
+    "WINDOW": ([STRING, LONG, LONG], DRAW_WINDOW_HANDLE),
+    "CLOSE": ([DRAW_WINDOW_HANDLE], BOOL),
+    "WINDOW_ID": ([DRAW_WINDOW_HANDLE], LONG),
+    "SET_TITLE": ([DRAW_WINDOW_HANDLE, STRING], BOOL),
+    "SET_FULLSCREEN": ([DRAW_WINDOW_HANDLE, BOOL], BOOL),
+    "SET_LOGICAL_SIZE": ([DRAW_WINDOW_HANDLE, LONG, LONG], BOOL),
+    "SET_VSYNC": ([DRAW_WINDOW_HANDLE, BOOL], BOOL),
+    "OUTPUT_WIDTH": ([DRAW_WINDOW_HANDLE], LONG),
+    "OUTPUT_HEIGHT": ([DRAW_WINDOW_HANDLE], LONG),
+    "RGBA": ([LONG, LONG, LONG, LONG], LONG),
+    "CLEAR": ([DRAW_WINDOW_HANDLE, LONG], BOOL),
+    "PRESENT": ([DRAW_WINDOW_HANDLE], BOOL),
+    "LINE": ([DRAW_WINDOW_HANDLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, LONG], BOOL),
+    "RECT": ([DRAW_WINDOW_HANDLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, LONG], BOOL),
+    "FILL_RECT": ([DRAW_WINDOW_HANDLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, LONG], BOOL),
+    "FILL_TRIANGLE": ([DRAW_WINDOW_HANDLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, LONG], BOOL),
+    "FILL_CIRCLE": ([DRAW_WINDOW_HANDLE, DOUBLE, DOUBLE, DOUBLE, LONG], BOOL),
+    "SET_CLIP": ([DRAW_WINDOW_HANDLE, LONG, LONG, LONG, LONG], BOOL),
+    "RESET_CLIP": ([DRAW_WINDOW_HANDLE], BOOL),
+    "LOAD_TEXTURE": ([DRAW_WINDOW_HANDLE, STRING], DRAW_TEXTURE_HANDLE),
+    "CLOSE_TEXTURE": ([DRAW_TEXTURE_HANDLE], BOOL),
+    "TEXTURE_WIDTH": ([DRAW_TEXTURE_HANDLE], LONG),
+    "TEXTURE_HEIGHT": ([DRAW_TEXTURE_HANDLE], LONG),
+    "BLIT": ([DRAW_WINDOW_HANDLE, DRAW_TEXTURE_HANDLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE], BOOL),
+    "BLIT_REGION": ([DRAW_WINDOW_HANDLE, DRAW_TEXTURE_HANDLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE,
+                     DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE], BOOL),
+    "POLL_EVENT": ([], LONG),
+    "WAIT_EVENT": ([LONG], LONG),
+    "EVENT_WINDOW_ID": ([], LONG),
+    "EVENT_X": ([], DOUBLE),
+    "EVENT_Y": ([], DOUBLE),
+    "EVENT_BUTTON": ([], LONG),
+    "EVENT_KEY": ([], STRING),
+    "EVENT_REPEAT": ([], BOOL),
+    "TEXT_INPUT": ([DRAW_WINDOW_HANDLE, BOOL], BOOL),
+    "EVENT_TEXT": ([], STRING),
+    "LAST_ERROR": ([], STRING),
+}
+
+
+def resolve_draw_function(name: str, uses: dict[str, str]) -> tuple[list[ast.TypeSpec], ast.TypeSpec] | None:
+    split = split_module_member(name)
+    if split is None or uses.get(split[0]) != "SYS.DRAW":
+        return None
+    return DRAW_FUNCTIONS.get(split[1].upper())

@@ -16,6 +16,8 @@ _HANDLE_FEATURES = {
     'TCP_LISTENER': frozenset({'net'}),
     'UDP_SOCKET': frozenset({'net'}),
     'WINDOW': frozenset({'gui'}),
+    'DRAW_WINDOW': frozenset({'draw'}),
+    'DRAW_TEXTURE': frozenset({'draw'}),
 }
 
 # 旧的 LIST/MAP kind 不接托管：它们的槽位里只有 double 和 char*，压根没有逐元素析构这回事。
@@ -31,6 +33,8 @@ _HANDLE_DROPS = {
     'TCP_LISTENER': 'sa_net_tcp_listener',
     'UDP_SOCKET': 'sa_net_udp',
     'WINDOW': 'sa_gui_window',
+    'DRAW_WINDOW': 'sa_draw_window',
+    'DRAW_TEXTURE': 'sa_draw_texture',
 }
 
 # 托管容器在 runtime 里的名字前缀。LIST 是连续存储的 vec，MAP 是 STRING key 的 dict。
@@ -169,7 +173,7 @@ def resource_traits(
         definitions = local_entities
         if split is not None:
             module = external_modules.get(split[0])
-            definitions = module.entities if module is not None else {}
+            definitions = {k: v for k, v in module.entities.items() if v.visibility == 'PUBLIC'} if module is not None else {}
             name = split[1]
         entity = definitions.get(name.lower())
         if entity is None:

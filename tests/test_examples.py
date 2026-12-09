@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from conftest import REPO_ROOT, build_temp, requires_c_compiler, requires_native_compiler
+from conftest import REPO_ROOT, build_temp, require_sdl3, requires_c_compiler, requires_native_compiler
 from sonalgebraic.analysis.semantics import check_program
 from sonalgebraic.driver.compiler import build_exe, check_source
 from sonalgebraic.frontend.parser import parse_program
@@ -113,6 +113,8 @@ def test_example_source_and_module_dependencies_check(entry: dict) -> None:
 ])
 @pytest.mark.parametrize("entry", PROGRAMS, ids=lambda entry: entry["path"])
 def test_example_build_and_automatic_output(entry: dict, backend: str) -> None:
+    if entry.get("build_requires") == "sdl3":
+        require_sdl3()
     with build_temp("example-", "example-tests") as temp:
         root = Path(temp)
         exe = root / "example.exe"

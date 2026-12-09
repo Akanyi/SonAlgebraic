@@ -26,6 +26,7 @@ class Declaration:
     mutable: bool
     expr: "Expr | None"
     line_no: int
+    visibility: str = "PUBLIC"
 
 
 @dataclass(frozen=True)
@@ -85,8 +86,8 @@ class Program:
 class EntityDef:
     name: str
     fields: list[Declaration]
-    is_public: bool
     line_no: int
+    visibility: str = "PUBLIC"
 
 
 @dataclass(frozen=True)

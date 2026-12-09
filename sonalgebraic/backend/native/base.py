@@ -55,6 +55,7 @@ class NativeGenBase:
     used_c_funcs: dict[str, ast.CFunctionDecl]
     used_external_subs: dict[str, ast.Subroutine]
     used_external_consts: dict[str, ast.Declaration]
+    container_value_ops: dict[tuple[str, str | None], list[str]]
     scope_resources: list[list[VarSlot]]
     temp_cleanup: list[list[str]]
     aggregate_temp_cleanup: dict[str, str]
@@ -282,12 +283,18 @@ class NativeGenBase:
         })
         return symbols
 
-    def error_message_ptr(self, error_ptr: str) -> str:
-        field = self.next_temp()
-        msg = self.next_temp()
-        self.emit(f"  {field} = getelementptr inbounds %SaError, ptr {error_ptr}, i64 0, i32 2")
-        self.emit(f"  {msg} = load ptr, ptr {field}")
-        return msg
+    def error_message(self, error: LLVMValue) -> str:
+        message = self.next_temp()
+        if error.type_name == "%SaError":
+            self.emit(f"  {message} = extractvalue %SaError {error.value}, 2")
+        else:
+            field = self.next_temp()
+            self.emit(f"  {field} = getelementptr inbounds %SaError, ptr {error.value}, i64 0, i32 2")
+            self.emit(f"  {message} = load ptr, ptr {field}")
+        is_null, safe = self.next_temp(), self.next_temp()
+        self.emit(f"  {is_null} = icmp eq ptr {message}, null")
+        self.emit(f"  {safe} = select i1 {is_null}, ptr @.sa_empty, ptr {message}")
+        return safe
 
     def string_ptr(self, value: str) -> str:
         escaped, size = llvm_string_literal(value)

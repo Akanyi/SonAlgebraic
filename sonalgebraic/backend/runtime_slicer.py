@@ -31,8 +31,8 @@ from .c_runtime import RUNTIME_IMPL, RUNTIME_PRELUDE
 # 运行时内部符号的两种命名：函数/变量用 sa_xxx，宏和枚举常量用 SA_XXX
 _SYMBOL_RE = re.compile(r"\b(sa_[a-z0-9_]+|SA_[A-Z0-9_]+)\b")
 _FEATURE_RE = re.compile(r"SA_ENABLE_([A-Z_]+)")
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_C_COMMENT_OR_LITERAL_RE = re.compile(r'''("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|/\*.*?\*/|//[^\n]*''', re.DOTALL)
+_LLVM_SYMBOL_RE = re.compile(r'"[^"\n]*"|;[^\n]*|@((?:sa_[a-z0-9_]+|SA_[A-Z0-9_]+))\b')
 
 # feature 宏名 -> runtime_features_for_program() 用的小写 feature 名。
 # GUI_GTK 不在此列：它不是程序特性，是构建期对宿主 GTK 的探测结果，
@@ -47,6 +47,7 @@ _FEATURE_NAMES = {
     "MAP": "map",
     "CONTAINER": "container",
     "GUI": "gui",
+    "DRAW": "draw",
     "ASYNC": "async",
 }
 
@@ -73,13 +74,14 @@ def _strip_comments(text: str) -> str:
     「sa_binary_range 同样写法」，不剥的话扫到这个名字就会把整个 BINARY 区
     拖进闭包，按需注入直接失效。
     """
-    return _LINE_COMMENT_RE.sub("", _BLOCK_COMMENT_RE.sub("", text))
+    return _C_COMMENT_OR_LITERAL_RE.sub(lambda match: match[1] if match[1] is not None else " ", text)
 
 
 def _symbols_in(text: str) -> set[str]:
     # SA_ENABLE_* 是 codegen 发的 feature 宏，不是运行时定义的符号，
     # 留在依赖里会永远找不到提供者。
-    return {name for name in _SYMBOL_RE.findall(_strip_comments(text)) if not name.startswith("SA_ENABLE_")}
+    code = _C_COMMENT_OR_LITERAL_RE.sub(" ", text)
+    return {name for name in _SYMBOL_RE.findall(code) if not name.startswith("SA_ENABLE_")}
 
 
 def _defined_globals(text: str) -> set[str]:
@@ -344,3 +346,8 @@ def runtime_impl_for(roots: set[str], features: set[str]) -> str:
 def runtime_symbols_in(text: str) -> set[str]:
     """从生成的 C 代码里挑出用到的运行时符号，作为闭包的根。"""
     return _symbols_in(text)
+
+
+def runtime_symbols_in_ir(text: str) -> set[str]:
+    """LLVM IR 的全局符号有 @ 前缀；字符串及分号后注释不参与依赖。"""
+    return {match[1] for match in _LLVM_SYMBOL_RE.finditer(text) if match[1] is not None}

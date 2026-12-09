@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from ...analysis.builtin_effects import builtin_effect
 from ...analysis.resource_traits import handle_close_owned_function
-from ...analysis.typesys import is_error, is_managed_resource, is_null, is_symbol
+from ...analysis.typesys import is_bool, is_error, is_managed_resource, is_null, is_string, is_symbol, resolve_draw_function
 from ...core import ast
 from ...core.errors import SonCompileError
 from ...core.names import split_module_member
@@ -40,9 +40,17 @@ class BuiltinsMixin(NativeGenBase):
             return LLVMValue("double", temp, ast.TypeSpec("NUM", "DOUBLE"))
         if name == "STRING":
             return self.string_conversion(expr)
+        if self.is_math_function(expr.name, "SQRT"):
+            self.use_runtime("sqrt")
+            arg = self.cast_to_double(self.expr(expr.args[0]))
+            temp = self.next_temp()
+            self.emit(f"  {temp} = call double @sqrt(double {arg.value})")
+            return LLVMValue("double", temp, ast.TypeSpec("NUM", "DOUBLE"))
         if self.is_math_function(expr.name, "POW"):
             if is_symbol(self.type_of_expr(expr)):
-                return self.symbol_expr(expr)
+                result = self.symbol_expr(expr)
+                self.register_temp_cleanup(result.value, ast.TypeSpec("SYMBOL"))
+                return result
             self.use_runtime("pow")
             a = self.cast_to_double(self.expr(expr.args[0]))
             b = self.cast_to_double(self.expr(expr.args[1]))
@@ -67,13 +75,19 @@ class BuiltinsMixin(NativeGenBase):
         binary_call = self.binary_function_call(expr)
         if binary_call is not None:
             return binary_call
+        container_call = self.managed_container_call(expr)
+        if container_call is not None:
+            return container_call
         list_call = self.list_function_call(expr)
         if list_call is not None:
             return list_call
         map_call = self.map_function_call(expr)
         if map_call is not None:
             return map_call
-        return self.gui_function_call(expr)
+        gui_call = self.gui_function_call(expr)
+        if gui_call is not None:
+            return gui_call
+        return self.draw_function_call(expr)
 
     def symbol_algebra_call(self, expr: ast.CallExpr) -> LLVMValue | None:
         name = expr.name.upper()
@@ -111,8 +125,8 @@ class BuiltinsMixin(NativeGenBase):
         value = self.expr(expr.args[0])
         if value.type_name == "ptr" and self.is_string_type(value.type_spec):
             return value  # 已经是字符串，直接透传
-        if value.type_name == "ptr" and is_error(value.type_spec or ast.TypeSpec("VOID")):
-            return LLVMValue("ptr", self.error_message_ptr(value.value), ast.TypeSpec("STRING"))
+        if is_error(value.type_spec or ast.TypeSpec("VOID")):
+            return LLVMValue("ptr", self.error_message(value), ast.TypeSpec("STRING"))
         temp = self.next_temp()
         if value.type_name == "ptr" and is_symbol(value.type_spec or ast.TypeSpec("VOID")):
             self.use_runtime("sa_symbol_to_string")
@@ -150,6 +164,7 @@ class BuiltinsMixin(NativeGenBase):
             "SLICE": ("sa_str_slice", "ptr {0}, i64 {1}, i64 {2}"),
             "UPPER": ("sa_str_upper", "ptr {0}"),
             "LOWER": ("sa_str_lower", "ptr {0}"),
+            "TRIM": ("sa_str_trim", "ptr {0}"),
             "REPLACE": ("sa_str_replace", "ptr {0}, ptr {1}, ptr {2}"),
         }
         if member in heap_returning:
@@ -357,8 +372,12 @@ class BuiltinsMixin(NativeGenBase):
             temp = self.next_temp()
             self.emit(f"  {temp} = call i64 @sa_net_udp_send_buffer_to(i64 {args[0].value}, ptr {args[1].value}, i64 {port.value}, i64 {args[3].value}, i64 {offset.value}, i64 {count.value})")
             return LLVMValue("i64", temp, ast.TypeSpec("NUM", "LONG"))
-        if member in {"LOCAL_PORT", "UDP_LOCAL_PORT"}:
-            fn = "sa_net_tcp_listener_local_port" if member == "LOCAL_PORT" else "sa_net_udp_local_port"
+        if member in {"LOCAL_PORT", "STREAM_LOCAL_PORT", "UDP_LOCAL_PORT"}:
+            fn = {
+                "LOCAL_PORT": "sa_net_tcp_listener_local_port",
+                "STREAM_LOCAL_PORT": "sa_net_stream_local_port",
+                "UDP_LOCAL_PORT": "sa_net_udp_local_port",
+            }[member]
             self.use_runtime(fn)
             temp = self.next_temp()
             self.emit(f"  {temp} = call i64 @{fn}(i64 {args[0].value})")
@@ -389,6 +408,14 @@ class BuiltinsMixin(NativeGenBase):
             self.use_runtime("sa_file_write")
             temp = self.next_temp()
             self.emit(f"  {temp} = call i64 @sa_file_write(i64 {handle}, ptr {args[1].value})")
+            return LLVMValue("i64", temp, ast.TypeSpec("NUM", "LONG"))
+        if member in {"READ_BUFFER", "WRITE_BUFFER"}:
+            fn = "sa_file_read_buffer" if member == "READ_BUFFER" else "sa_file_write_buffer"
+            self.use_runtime(fn)
+            offset = self.cast_to_i64(args[2])
+            count = self.cast_to_i64(args[3])
+            temp = self.next_temp()
+            self.emit(f"  {temp} = call i64 @{fn}(i64 {handle}, i64 {args[1].value}, i64 {offset.value}, i64 {count.value})")
             return LLVMValue("i64", temp, ast.TypeSpec("NUM", "LONG"))
         if member == "SEEK":
             self.use_runtime("sa_file_seek")
@@ -616,12 +643,13 @@ class BuiltinsMixin(NativeGenBase):
             raw = self.next_temp()
             self.emit(f"  {raw} = call i32 @{fn}(i64 {args[0].value}, i64 {index.value}, ptr {args[2].value})")
             return self.i32_status(raw)
-        if member in {"POP_STR", "GET_STR", "JOIN_STR", "LAST_ERROR"}:
+        if member in {"POP_STR", "GET_STR", "JOIN_STR", "LAST_ERROR", "LAST_ERROR_MANAGED"}:
             fn = {
                 "POP_STR": "sa_strlist_pop",
                 "GET_STR": "sa_strlist_get",
                 "JOIN_STR": "sa_strlist_join",
                 "LAST_ERROR": "sa_list_last_error_copy",
+                "LAST_ERROR_MANAGED": "sa_container_last_error_copy",
             }[member]
             self.use_runtime(fn)
             temp = self.next_temp()
@@ -634,9 +662,9 @@ class BuiltinsMixin(NativeGenBase):
                 self.emit(f"  {temp} = call ptr @{fn}(i64 {args[0].value})")
             else:
                 self.emit(f"  {temp} = call ptr @{fn}()")
-            self.use_runtime("free")
-            self.add_temp_cleanup(f"  call void @free(ptr {temp})")
-            return LLVMValue("ptr", temp, ast.TypeSpec("STRING"))
+            kind = ast.TypeSpec("STRING")
+            self.register_temp_cleanup(temp, kind)
+            return LLVMValue("ptr", temp, kind)
         return None
 
     def map_function_call(self, expr: ast.CallExpr) -> LLVMValue | None:
@@ -702,17 +730,21 @@ class BuiltinsMixin(NativeGenBase):
             raw = self.next_temp()
             self.emit(f"  {raw} = call i32 @{fn}(i64 {args[0].value})")
             return self.i32_status(raw)
-        if member in {"GET_STR", "LAST_ERROR"}:
-            fn = "sa_strmap_get" if member == "GET_STR" else "sa_map_last_error_copy"
+        if member in {"GET_STR", "LAST_ERROR", "LAST_ERROR_MANAGED"}:
+            fn = {
+                "GET_STR": "sa_strmap_get",
+                "LAST_ERROR": "sa_map_last_error_copy",
+                "LAST_ERROR_MANAGED": "sa_container_last_error_copy",
+            }[member]
             self.use_runtime(fn)
             temp = self.next_temp()
             if member == "GET_STR":
                 self.emit(f"  {temp} = call ptr @{fn}(i64 {args[0].value}, ptr {args[1].value})")
             else:
                 self.emit(f"  {temp} = call ptr @{fn}()")
-            self.use_runtime("free")
-            self.add_temp_cleanup(f"  call void @free(ptr {temp})")
-            return LLVMValue("ptr", temp, ast.TypeSpec("STRING"))
+            kind = ast.TypeSpec("STRING")
+            self.register_temp_cleanup(temp, kind)
+            return LLVMValue("ptr", temp, kind)
         return None
 
     def gui_function_call(self, expr: ast.CallExpr) -> LLVMValue | None:
@@ -726,11 +758,11 @@ class BuiltinsMixin(NativeGenBase):
             self.emit(f"  {result} = call i32 @sa_gui_run()")
             return self.i32_status(result)
         if member == "ON_CLICK":
-            widget = self.expr(expr.args[0])
+            widget = "0" if isinstance(expr.args[0], ast.NullLiteral) else self.expr(expr.args[0]).value
             handler = LLVMValue("ptr", "null", ast.TypeSpec("SUB")) if isinstance(expr.args[1], ast.NullLiteral) else self.expr(expr.args[1])
             self.use_runtime("sa_gui_on_click")
             result = self.next_temp()
-            self.emit(f"  {result} = call i32 @sa_gui_on_click(i64 {widget.value}, ptr {handler.value})")
+            self.emit(f"  {result} = call i32 @sa_gui_on_click(i64 {widget}, ptr {handler.value})")
             return self.i32_status(result)
         args = [LLVMValue("i64", "0", ast.TypeSpec("HANDLE")) if isinstance(arg, ast.NullLiteral) else self.expr(arg) for arg in expr.args]
         if member == "WINDOW":
@@ -782,6 +814,35 @@ class BuiltinsMixin(NativeGenBase):
             self.add_temp_cleanup(f"  call void @free(ptr {temp})")
             return LLVMValue("ptr", temp, ast.TypeSpec("STRING"))
         return None
+
+    def draw_function_call(self, expr: ast.CallExpr) -> LLVMValue | None:
+        signature = resolve_draw_function(expr.name, self.checked.uses)
+        if signature is None:
+            return None
+        params, result_type = signature
+        member = expr.name.rsplit(".", 1)[1].lower()
+        function = f"sa_draw_{member}"
+        if member in {"close", "close_texture"}:
+            value = self.cast_value(self.expr(expr.args[0]), params[0])
+            return self.close_call(expr, function, value.value)
+        args = []
+        for arg, param in zip(expr.args, params):
+            value = self.cast_value(self.expr(arg), param)
+            if is_bool(param):
+                widened = self.next_temp()
+                self.emit(f"  {widened} = zext i1 {value.value} to i32")
+                args.append(f"i32 {widened}")
+            else:
+                args.append(f"{value.type_name} {value.value}")
+        abi_type = self.c_abi_type(result_type)
+        self.use_runtime(function)
+        result = self.next_temp()
+        self.emit(f"  {result} = call {abi_type} @{function}({', '.join(args)})")
+        if is_bool(result_type):
+            return self.i32_status(result)
+        if is_string(result_type):
+            self.register_temp_cleanup(result, result_type)
+        return LLVMValue(abi_type, result, result_type)
 
     def coerce_str_arg(self, value: LLVMValue) -> str:
         # SLICE 的 start/count 是 i64，其余字符串参数是 ptr。这里按已求值的类型直接取值，

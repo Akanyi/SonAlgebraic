@@ -14,6 +14,9 @@ class EntitiesMixin(CGenBase):
     def generate_entities(self) -> str:
         chunks: list[str] = []
         for entity in self.checked.program.entities:
+            if self.dynamic and self.module_name and entity.visibility == "PUBLIC":
+                # 动态库模式下本 TU 已 #include 模块自己的头文件，避免重复定义公开 typedef
+                continue
             chunks.append(self.source_comment(entity.line_no, 0))
             chunks.append("typedef struct {")
             for field in entity.fields:
@@ -44,7 +47,8 @@ class EntitiesMixin(CGenBase):
         if split:
             alias, member = split
             module = self.checked.external_modules.get(alias)
-            return module.entities.get(member.lower()) if module is not None else None
+            entity = module.entities.get(member.lower()) if module is not None else None
+            return entity if entity is not None and entity.visibility == "PUBLIC" else None
         return self.checked.entities.get(subtype.lower())
 
     def entity_init_lines(self, target: str, type_spec: ast.TypeSpec, indent: int) -> list[str]:

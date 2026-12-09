@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -8,25 +9,32 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from zipfile import ZipFile
 
 from ..backend.codegen import generate_c
 from ..backend.native import generate_native_llvm_ir
 from ..analysis.diagnostics import Diagnostic
+from ..core import ast
 from ..core.errors import SonCompileError, module_cycle_error
-from ..core.lines import PHYSICAL_LINE_ATTR
+from ..core.lines import PHYSICAL_LINE_ATTR, read_numbered_lines
 from ..core.sdk_env import toolchain_install_hint
 from ..analysis.exports import collect_exports
 from ..core.module_model import ModuleExports
-from ..packaging.module_compiler import compile_project, rewrite_runtime_for_native
+from ..packaging.module_compiler import ModuleBuildPlan, compile_project, rewrite_runtime_for_native
 from ..core.names import module_path_to_slib, module_path_to_source, module_symbol_prefix
-from ..frontend.parser import parse_program
-from ..analysis.semantics import check_program, collect_program_diagnostics
+from ..frontend.parser import Parser, parse_program
+from ..analysis.semantics import CheckedProgram, analyze_program, check_program
 from ..analysis.typesys import BUILTIN_MODULES, runtime_features_for_program
-from ..packaging.slib import build_slib
+from ..packaging.slib import build_slib, read_slib_exports
 from ..packaging.toolchain import LIBRARY_FILE_SUFFIXES, validate_link_library
-from ..packaging.spkg import extract_spkg, spkg_module_source
+from ..packaging.spkg import (
+    extract_spkg,
+    resolve_spkg_module,
+    resolve_spkg_module_exports,
+    spkg_extract_dir,
+    validate_spkg_graph,
+)
 from ..packaging.toolchain import host_target, normalize_target
+from .draw import draw_build_args, draw_build_output, draw_module_dlls
 from .project import ProjectConfig, discover_project_config, resolve_project_spkgs
 
 
@@ -68,34 +76,46 @@ def resolve_compiler_context(
     )
 
 
-def compile_to_native_ir(source_path: Path, ir_path: Path, spkgs: list[Path] | None = None) -> Path:
+def compile_to_native_ir(
+    source_path: Path,
+    ir_path: Path,
+    spkgs: list[Path] | None = None,
+    *,
+    checked: CheckedProgram | None = None,
+) -> Path:
     if spkgs:
         raise SonCompileError("native 后端暂不支持 .spkg")
-    if source_has_user_modules(source_path):
+    program = checked.program if checked is not None else parse_program(source_path.read_text(encoding="utf-8-sig"))
+    if _has_user_modules(program):
         raise SonCompileError("native 后端暂不支持用户模块")
-    source = source_path.read_text(encoding="utf-8-sig")
-    checked = check_program(parse_program(source))
+    checked = checked or check_program(program)
     ir_path.parent.mkdir(parents=True, exist_ok=True)
     ir_path.write_text(generate_native_llvm_ir(checked), encoding="utf-8")
     return ir_path
 
 
-def compile_to_c(source_path: Path, c_path: Path, target: str | None = None, spkgs: list[Path] | None = None) -> Path:
-    if source_has_user_modules(source_path):
+def compile_to_c(
+    source_path: Path,
+    c_path: Path,
+    target: str | None = None,
+    spkgs: list[Path] | None = None,
+    *,
+    checked: CheckedProgram | None = None,
+) -> Path:
+    program = checked.program if checked is not None else parse_program(source_path.read_text(encoding="utf-8-sig"))
+    if _has_user_modules(program):
         out_dir = c_path if c_path.suffix == "" else c_path.with_suffix("")
-        plan = compile_project(source_path, out_dir, target, spkgs=spkgs)
+        plan = compile_project(source_path, out_dir, target, spkgs=spkgs, main_program=program)
         return plan.main_c
 
-    source = source_path.read_text(encoding="utf-8-sig")
-    checked = check_program(parse_program(source))
+    checked = checked or check_program(program)
     c_path.parent.mkdir(parents=True, exist_ok=True)
     c_path.write_text(generate_c(checked), encoding="utf-8")
     return c_path
 
 
 def check_source(source_path: Path, spkgs: list[Path] | None = None) -> None:
-    source = source_path.read_text(encoding="utf-8-sig")
-    diagnostics = _collect_source_text_diagnostics(source_path, source, spkgs, max_errors=50)
+    diagnostics = collect_source_diagnostics(source_path, spkgs)
     if not diagnostics:
         return
     if len(diagnostics) == 1:
@@ -105,53 +125,73 @@ def check_source(source_path: Path, spkgs: list[Path] | None = None) -> None:
 
 def collect_source_diagnostics(source_path: Path, spkgs: list[Path] | None = None, max_errors: int = 50) -> list[SonCompileError]:
     source = source_path.read_text(encoding="utf-8-sig")
-    return _collect_source_text_diagnostics(source_path, source, spkgs, max_errors)
+    _, errors = _analyze_source_text(source_path, source, spkgs, max_errors)
+    return errors
 
 
 def check_source_diagnostics(source_path: Path, spkgs: list[Path] | None = None, max_errors: int = 50) -> list[Diagnostic]:
+    _, _, diagnostics = analyze_source(source_path, spkgs, max_errors)
+    return diagnostics
+
+
+def analyze_source(
+    source_path: Path,
+    spkgs: list[Path] | None = None,
+    max_errors: int = 50,
+) -> tuple[CheckedProgram | None, str, list[Diagnostic]]:
     source = source_path.read_text(encoding="utf-8-sig")
-    return [Diagnostic.from_compile_error(error, source) for error in _collect_source_text_diagnostics(source_path, source, spkgs, max_errors=max_errors)]
+    checked, errors = _analyze_source_text(source_path, source, spkgs, max_errors)
+    return checked, source, [Diagnostic.from_compile_error(error, source) for error in errors]
 
 
-def _check_source_text(source_path: Path, source: str, spkgs: list[Path] | None = None) -> None:
-    diagnostics = _collect_source_text_diagnostics(source_path, source, spkgs, max_errors=1)
-    if diagnostics:
-        raise diagnostics[0]
-
-
-def _collect_source_text_diagnostics(source_path: Path, source: str, spkgs: list[Path] | None = None, max_errors: int = 50) -> list[SonCompileError]:
+def _analyze_source_text(
+    source_path: Path,
+    source: str,
+    spkgs: list[Path] | None,
+    max_errors: int,
+) -> tuple[CheckedProgram | None, list[SonCompileError]]:
     max_errors = max(1, max_errors)
     diagnostics: list[SonCompileError] = []
     parse_source = source
-    program = None
-    for _ in range(max_errors):
+    while len(diagnostics) < max_errors:
         try:
-            program = parse_program(parse_source)
+            lines = read_numbered_lines(parse_source)
             break
         except SonCompileError as exc:
             diagnostics.append(exc)
-            if exc.line_no is None:
-                return diagnostics
-            # 行号本身出问题的错误带的是物理行号，按 SA 行号去找会命中开头某个同号的
-            # 合法行，把它注释掉既没消除故障行、下一轮还会报同一个错（实测重复输出）
-            if getattr(exc, PHYSICAL_LINE_ATTR, None) is not None:
-                recovered = blank_out_physical_line(parse_source, exc.line_no)
-            else:
-                recovered = comment_out_source_line(parse_source, exc.line_no)
-            if recovered == parse_source:
-                return diagnostics
-            parse_source = recovered
-    if program is None:
-        return diagnostics[:max_errors]
-    if len(diagnostics) >= max_errors:
-        return diagnostics[:max_errors]
+            physical_no = getattr(exc, PHYSICAL_LINE_ATTR, None)
+            if physical_no is None:
+                return None, diagnostics
+            parse_source = blank_out_physical_line(parse_source, physical_no)
+    else:
+        return None, diagnostics
 
-    with TemporaryDirectory(prefix="sonalgebraic-check-") as temp:
+    line_indexes: dict[int, int] | None = None
+    while len(diagnostics) < max_errors:
         try:
-            spkg_dirs = extract_spkgs_for_check(spkgs or [], Path(temp))
+            program = Parser(lines).parse_program()
+            break
         except SonCompileError as exc:
             diagnostics.append(exc)
-            return diagnostics[:max_errors]
+            if line_indexes is None:
+                line_indexes = {line.no: index for index, line in enumerate(lines)}
+            index = line_indexes.get(exc.line_no) if exc.line_no is not None else None
+            if index is None or not lines[index].text:
+                return None, diagnostics
+            # 替换正文而不重新补号：无行号和混合编号的文件也能按原位置继续恢复。
+            lines[index] = replace(lines[index], text="")
+    else:
+        return None, diagnostics
+
+    with ExitStack() as stack:
+        spkg_dirs = []
+        try:
+            if spkgs:
+                temp = stack.enter_context(TemporaryDirectory(prefix="sonalgebraic-check-"))
+                spkg_dirs = extract_spkgs_for_check(spkgs, Path(temp))
+        except SonCompileError as exc:
+            diagnostics.append(exc)
+            return None, diagnostics
         external_modules: dict[str, ModuleExports] = {}
         checked_modules: dict[str, ModuleExports] = {}
         for use in program.uses:
@@ -161,10 +201,13 @@ def _collect_source_text_diagnostics(source_path: Path, source: str, spkgs: list
                 exports = check_module_for_source(use.module, source_path.parent, checked_modules, [], spkg_dirs)
             except SonCompileError as exc:
                 diagnostics.append(exc)
-                return diagnostics[:max_errors]
+                return None, diagnostics
             external_modules[use.alias.lower()] = exports
-        diagnostics.extend(collect_program_diagnostics(program, external_modules=external_modules, require_main=True, max_errors=max_errors - len(diagnostics)))
-        return diagnostics[:max_errors]
+        checked, semantic_errors = analyze_program(
+            program, external_modules=external_modules, max_errors=max_errors - len(diagnostics),
+        )
+        diagnostics.extend(semantic_errors)
+        return (None if diagnostics else checked), diagnostics
 
 
 def blank_out_physical_line(source: str, physical_no: int) -> str:
@@ -180,30 +223,21 @@ def blank_out_physical_line(source: str, physical_no: int) -> str:
     return "".join(lines)
 
 
-def comment_out_source_line(source: str, line_no: int) -> str:
-    lines = source.splitlines(keepends=True)
-    changed = False
-    for index, raw in enumerate(lines):
-        stripped = raw.lstrip()
-        if not stripped.startswith(str(line_no)):
-            continue
-        after_number = stripped[len(str(line_no)) :]
-        if after_number and not after_number[0].isspace():
-            continue
-        indent = raw[: len(raw) - len(stripped)]
-        newline = "\n" if raw.endswith("\n") else ""
-        lines[index] = f"{indent}{line_no} REM diagnostic recovery{newline}"
-        changed = True
-        break
-    return "".join(lines) if changed else source
-
-
 def extract_spkgs_for_check(spkgs: list[Path], temp_dir: Path) -> list[Path]:
     dirs: list[Path] = []
+    loaded: list[tuple[str, dict]] = []
+    seen: set[str] = set()
     for path in spkgs:
-        extract_dir = temp_dir / path.stem
-        extract_spkg(path, extract_dir)
+        resolved = str(path.resolve()).lower()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        extract_dir = spkg_extract_dir(temp_dir, path)
+        manifest = extract_spkg(path, extract_dir)
         dirs.append(extract_dir)
+        loaded.append((path.name, manifest))
+    if loaded:
+        validate_spkg_graph(loaded)
     return dirs
 
 
@@ -214,6 +248,8 @@ def check_module_for_source(
     visiting: list[str],
     spkg_dirs: list[Path],
 ) -> ModuleExports:
+    from ..packaging.module_compiler import _qualify_in_package
+
     key = module.lower()
     if key in checked_modules:
         return checked_modules[key]
@@ -224,14 +260,36 @@ def check_module_for_source(
     module_text: str | None = None
     module_path: Path | None = None
     try:
-        source_text, dep_root, module_path = read_module_source_for_check(module, source_root, spkg_dirs)
+        module_path = module_path_to_source(source_root, module)
+        if module_path.exists():
+            source_text = module_path.read_text(encoding="utf-8-sig")
+            pkg_scope = None
+        else:
+            slib_path = module_path_to_slib(source_root, module)
+            if slib_path.exists():
+                try:
+                    packaged_exports = read_slib_exports(slib_path, module)
+                except SonCompileError as exc:
+                    if exc.origin_path is None:
+                        exc.origin_path = str(slib_path)
+                    raise
+                for name, exports in packaged_exports.items():
+                    checked_modules.setdefault(name, exports)
+                return checked_modules[key]
+
+            source_text, module_path, pkg_scope, prebuilt_exports = _read_spkg_source_for_check(module, spkg_dirs)
+            if prebuilt_exports is not None:
+                checked_modules[key] = prebuilt_exports
+                return prebuilt_exports
+        assert source_text is not None
         module_text = source_text
         program = parse_program(source_text)
         external_modules: dict[str, ModuleExports] = {}
         for use in program.uses:
             if use.module in BUILTIN_MODULES:
                 continue
-            exports = check_module_for_source(use.module, dep_root, checked_modules, visiting, spkg_dirs)
+            dep_mod = _qualify_in_package(use.module, pkg_scope, spkg_dirs)
+            exports = check_module_for_source(dep_mod, module_path.parent, checked_modules, visiting, spkg_dirs)
             external_modules[use.alias.lower()] = exports
         check_program(program, external_modules=external_modules, require_main=False)
         exports = collect_exports(module, program)
@@ -247,44 +305,25 @@ def check_module_for_source(
         visiting.pop()
 
 
-def read_module_source_for_check(module: str, source_root: Path, spkg_dirs: list[Path]) -> tuple[str, Path, Path]:
-    """返回 (源码, 依赖解析根目录, 源码所在路径)。第三项用于把诊断指回模块自己的文件。"""
-    source_path = module_path_to_source(source_root, module)
-    if source_path.exists():
-        return source_path.read_text(encoding="utf-8-sig"), source_path.parent, source_path
-
-    slib_path = module_path_to_slib(source_root, module)
-    if slib_path.exists():
-        source_text = read_slib_root_source_for_check(slib_path)
-        return source_text, source_root, slib_path
-
+def _read_spkg_source_for_check(
+    module: str,
+    spkg_dirs: list[Path],
+) -> tuple[str | None, Path, str, ModuleExports | None]:
     for spkg_dir in spkg_dirs:
         manifest_path = spkg_dir / "manifest.json"
         if not manifest_path.exists():
             continue
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        spkg_source = spkg_module_source(manifest, module, spkg_dir)
-        if spkg_source is not None and spkg_source.exists():
-            return spkg_source.read_text(encoding="utf-8-sig"), spkg_source.parent, spkg_source
+        resolution = resolve_spkg_module(manifest, module, spkg_dir)
+        if resolution is None:
+            continue
+        exports = resolve_spkg_module_exports(resolution)
+        if resolution.source_allowed and resolution.source_path is not None:
+            return resolution.source_path.read_text(encoding="utf-8-sig"), resolution.source_path, resolution.package_name, None
+        anchor = resolution.header_path or spkg_dir
+        return None, anchor, resolution.package_name, exports
 
     raise SonCompileError(f"找不到模块源文件、.slib 或 .spkg: {module}")
-
-
-def read_slib_root_source_for_check(slib_path: Path) -> str:
-    from ..packaging.slib import verify_slib_integrity, verify_unit_export_hash
-
-    with ZipFile(slib_path) as archive:
-        manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
-        verify_slib_integrity(archive, manifest, slib_path)
-        root_module = manifest.get("root_module")
-        for item in manifest.get("units", []):
-            if item.get("module") == root_module:
-                source_text = archive.read(item["source_entry"]).decode("utf-8-sig")
-                program = parse_program(source_text)
-                exports = collect_exports(root_module, program)
-                verify_unit_export_hash(manifest, root_module, exports, slib_path)
-                return source_text
-    raise SonCompileError(f".slib 缺少根模块源码: {slib_path}")
 
 
 def module_project_dir(output_path: Path, intermediate_path: Path | None) -> Path:
@@ -300,6 +339,14 @@ def module_project_dir(output_path: Path, intermediate_path: Path | None) -> Pat
     return parent / f"{output_path.stem}-c"
 
 
+def _intermediate_path(path: Path, keep: bool, stack: ExitStack) -> Path:
+    if keep:
+        return path
+    # 只清理由本次构建创建的目录，并在编译错误时一并收尾。
+    directory = stack.enter_context(TemporaryDirectory(prefix="sonalgebraic-build-"))
+    return Path(directory) / path.name
+
+
 def build_exe(
     source_path: Path,
     output_path: Path,
@@ -308,41 +355,45 @@ def build_exe(
     target: str | None = None,
     spkgs: list[Path] | None = None,
     backend: str = "c",
+    *,
+    checked: CheckedProgram | None = None,
 ) -> BuildResult:
     if backend == "native":
-        return build_native_exe(source_path, output_path, ir_path=c_path, keep_ir=keep_c, target=target, spkgs=spkgs)
+        return build_native_exe(source_path, output_path, ir_path=c_path, keep_ir=keep_c, target=target, spkgs=spkgs, checked=checked)
     if backend != "c":
         raise SonCompileError(f"未知后端: {backend}")
-    if source_has_user_modules(source_path):
-        out_dir = module_project_dir(output_path, c_path)
-        plan = compile_project(source_path, out_dir, target, spkgs=spkgs)
+    program = checked.program if checked is not None else parse_program(source_path.read_text(encoding="utf-8-sig"))
+    if _has_user_modules(program):
+        with ExitStack() as stack:
+            out_dir = _intermediate_path(module_project_dir(output_path, c_path), keep_c or c_path is not None, stack)
+            plan = compile_project(source_path, out_dir, target, spkgs=spkgs, main_program=program)
+            compiler = find_c_compiler(target)
+            if compiler is None:
+                raise missing_compiler_error(target)
+            run_c_compiler(
+                compiler, plan.c_files, output_path, include_dir=out_dir,
+                source_dirs=[source_path.parent, *(Path(unit.source_path).parent for unit in plan.modules.values())],
+                libs=plan.libs, link_libs=plan.link_libs, target=target,
+                extra_args=gui_backend_args(plan.runtime_features, target),
+                runtime_features=plan.runtime_features,
+                runtime_dlls=plan.dlls,
+            )
+            return BuildResult(plan.main_c, output_path, compiler)
+
+    checked = checked or check_program(program)
+    with ExitStack() as stack:
+        c_file = _intermediate_path(c_path or output_path.with_suffix(".c"), keep_c or c_path is not None, stack)
+        c_file.parent.mkdir(parents=True, exist_ok=True)
+        c_file.write_text(generate_c(checked), encoding="utf-8")
         compiler = find_c_compiler(target)
         if compiler is None:
             raise missing_compiler_error(target)
-        run_c_compiler(compiler, plan.c_files, output_path, include_dir=out_dir, libs=plan.libs, link_libs=plan.link_libs, target=target, extra_args=gui_backend_args(plan.runtime_features, target))
-        for dll in plan.dlls:
-            shutil.copy2(dll, output_path.parent / dll.name)
-        # 模块项目的「生成的 C」是整个 out_dir，不是一个文件；不跟着 keep_c 走的话
-        # --discard-c 在加了模块之后就静默失效了。dll 已经在上面拷出去了，可以整目录删。
-        if not keep_c and c_path is None:
-            shutil.rmtree(out_dir, ignore_errors=True)
-        return BuildResult(plan.main_c, output_path, compiler)
 
-    c_file = c_path or output_path.with_suffix(".c")
-    source = source_path.read_text(encoding="utf-8-sig")
-    checked = check_program(parse_program(source))
-    c_file.parent.mkdir(parents=True, exist_ok=True)
-    c_file.write_text(generate_c(checked), encoding="utf-8")
-    compiler = find_c_compiler(target)
-    if compiler is None:
-        raise missing_compiler_error(target)
-
-    features = runtime_features_for_program(checked.program, checked.uses)
-    link_libs = [lib.library for lib in checked.c_libs.values()] + builtin_link_libs(checked.uses, target, features)
-    run_c_compiler(compiler, [c_file], output_path, link_libs=link_libs, target=target, extra_args=gui_backend_args(features, target))
-    if not keep_c and c_path is None:
-        c_file.unlink(missing_ok=True)
-    return BuildResult(c_file, output_path, compiler)
+        features = runtime_features_for_program(checked.program, checked.uses)
+        link_libs = [lib.library for lib in checked.c_libs.values()] + builtin_link_libs(checked.uses, target, features)
+        run_c_compiler(compiler, [c_file], output_path, source_dirs=[source_path.parent], link_libs=link_libs, target=target,
+                       extra_args=gui_backend_args(features, target), runtime_features=features)
+        return BuildResult(c_file, output_path, compiler)
 
 
 def build_native_exe(
@@ -352,49 +403,61 @@ def build_native_exe(
     keep_ir: bool = True,
     target: str | None = None,
     spkgs: list[Path] | None = None,
+    *,
+    checked: CheckedProgram | None = None,
 ) -> BuildResult:
-    if source_has_user_modules(source_path):
-        out_dir = module_project_dir(output_path, ir_path)
-        plan = compile_project(source_path, out_dir, target, spkgs=spkgs)
-        ir_file = ir_path or out_dir / source_path.with_suffix(".ll").name
-        compile_main_to_native_ir_with_modules(source_path, ir_file, plan)
+    program = checked.program if checked is not None else parse_program(source_path.read_text(encoding="utf-8-sig"))
+    if _has_user_modules(program):
+        return _build_native_project(source_path, output_path, ir_path, keep_ir, target, spkgs, program)
+
+    if spkgs:
+        raise SonCompileError("native 后端暂不支持 .spkg")
+    checked = checked or check_program(program)
+    with ExitStack() as stack:
+        ir_file = _intermediate_path(ir_path or output_path.with_suffix(".ll"), keep_ir or ir_path is not None, stack)
+        ir_text = generate_native_llvm_ir(checked)
+        ir_file.parent.mkdir(parents=True, exist_ok=True)
+        ir_file.write_text(ir_text, encoding="utf-8")
         compiler = find_native_compiler(target)
         if compiler is None:
             raise missing_compiler_error(target, native=True)
-        # plan 里的 runtime 切片是按 main.c 裁的，而这条路径的主程序是 IR，按 IR 重算
-        rewrite_runtime_for_native(plan, ir_file.read_text(encoding="utf-8"))
-        module_sources = [Path(unit.c_path) for unit in plan.modules.values() if unit.c_path]
-        extra_sources = [*( [plan.runtime_c] if plan.runtime_c is not None else [] ), *module_sources]
-        run_native_compiler(compiler, ir_file, output_path, target=target, extra_sources=extra_sources, libs=plan.libs, link_libs=plan.link_libs, extra_args=gui_backend_args(plan.runtime_features, target))
-        for dll in plan.dlls:
-            shutil.copy2(dll, output_path.parent / dll.name)
-        # 与 C 后端的模块分支同理：中间产物是整个 out_dir，--discard-c 得能删掉它
-        if not keep_ir and ir_path is None:
-            shutil.rmtree(out_dir, ignore_errors=True)
+        # 与 IR 一起链接 C 运行时；每个 IR 对应自己的运行时切片。
+        runtime_c = ir_file.with_suffix(".runtime.c")
+        features = runtime_features_for_program(checked.program, checked.uses)
+        runtime_c.write_text(_native_runtime_source(features, ir_text), encoding="utf-8")
+        link_libs = [lib.library for lib in checked.c_libs.values()] + builtin_link_libs(checked.uses, target, features)
+        run_native_compiler(compiler, ir_file, output_path, target=target, extra_sources=[runtime_c], link_libs=link_libs,
+                            extra_args=gui_backend_args(features, target), runtime_features=features)
         return BuildResult(ir_file, output_path, compiler)
 
-    ir_file = ir_path or output_path.with_suffix(".ll")
-    compile_to_native_ir(source_path, ir_file, spkgs=spkgs)
-    compiler = find_native_compiler(target)
-    if compiler is None:
-        raise missing_compiler_error(target, native=True)
-    # native 不在 IR 里重写算法，而是链接 C 运行时。把 runtime 源码写到 IR 旁，
-    # 与 .ll 一起交给 clang/zig 编译链接（clang 按扩展名分别处理 .ll 与 .c）。
-    checked = check_program(parse_program(source_path.read_text(encoding="utf-8-sig")))
-    runtime_c = ir_file.with_name("sa_runtime.c")
-    features = runtime_features_for_program(checked.program, checked.uses)
-    runtime_c.write_text(_native_runtime_source(features, ir_file.read_text(encoding="utf-8")), encoding="utf-8")
-    link_libs = [lib.library for lib in checked.c_libs.values()] + builtin_link_libs(checked.uses, target, features)
-    run_native_compiler(compiler, ir_file, output_path, target=target, extra_sources=[runtime_c], link_libs=link_libs, extra_args=gui_backend_args(features, target))
-    if not keep_ir and ir_path is None:
-        ir_file.unlink(missing_ok=True)
-        runtime_c.unlink(missing_ok=True)
-    return BuildResult(ir_file, output_path, compiler)
+
+def _build_native_project(
+    source_path: Path, output_path: Path, ir_path: Path | None, keep_ir: bool,
+    target: str | None, spkgs: list[Path] | None, program: ast.Program,
+) -> BuildResult:
+    with ExitStack() as stack:
+        out_dir = _intermediate_path(module_project_dir(output_path, ir_path), keep_ir or ir_path is not None, stack)
+        plan = compile_project(source_path, out_dir, target, spkgs=spkgs, main_program=program)
+        ir_file = ir_path or out_dir / source_path.with_suffix(".ll").name
+        ir_text = _module_entry_ir(plan.main_checked, plan)
+        ir_file.parent.mkdir(parents=True, exist_ok=True)
+        ir_file.write_text(ir_text, encoding="utf-8")
+        compiler = find_native_compiler(target)
+        if compiler is None:
+            raise missing_compiler_error(target, native=True)
+        rewrite_runtime_for_native(plan, ir_text)
+        module_sources = [Path(unit.c_path) for unit in plan.modules.values() if unit.c_path]
+        assert plan.runtime_c is not None
+        include_args = [f"-I{directory}" for directory in dict.fromkeys(Path(unit.source_path).parent for unit in plan.modules.values())]
+        run_native_compiler(compiler, ir_file, output_path, target=target, extra_sources=[plan.runtime_c, *module_sources],
+                            libs=plan.libs, link_libs=plan.link_libs,
+                            extra_args=[*include_args, *gui_backend_args(plan.runtime_features, target)],
+                            runtime_features=plan.runtime_features, runtime_dlls=plan.dlls)
+        return BuildResult(ir_file, output_path, compiler)
 
 
-def compile_main_to_native_ir_with_modules(source_path: Path, ir_path: Path, plan) -> Path:
-    source = source_path.read_text(encoding="utf-8-sig")
-    program = parse_program(source)
+def compile_main_to_native_ir_with_modules(source_path: Path, ir_path: Path, plan: ModuleBuildPlan) -> Path:
+    program = parse_program(source_path.read_text(encoding="utf-8-sig"))
     external_modules = {}
     for use in program.uses:
         if use.module in BUILTIN_MODULES:
@@ -404,11 +467,15 @@ def compile_main_to_native_ir_with_modules(source_path: Path, ir_path: Path, pla
             raise SonCompileError(f"找不到已编译模块: {use.module}", use.line_no)
         external_modules[use.alias.lower()] = unit.exports
     checked = check_program(program, external_modules=external_modules, require_main=True)
+    ir_path.parent.mkdir(parents=True, exist_ok=True)
+    ir_path.write_text(_module_entry_ir(checked, plan), encoding="utf-8")
+    return ir_path
+
+
+def _module_entry_ir(checked: CheckedProgram, plan: ModuleBuildPlan) -> str:
     init_calls = [module_symbol_prefix(unit.exports.module) + "_init" for unit in plan.modules.values()]
     free_calls = [module_symbol_prefix(unit.exports.module) + "_free" for unit in plan.modules.values()]
-    ir_path.parent.mkdir(parents=True, exist_ok=True)
-    ir_path.write_text(generate_native_llvm_ir(checked, main_init_calls=init_calls, main_free_calls=free_calls), encoding="utf-8")
-    return ir_path
+    return generate_native_llvm_ir(checked, main_init_calls=init_calls, main_free_calls=free_calls)
 
 
 def gui_backend_args(features: set[str] | None, target: str | None = None) -> list[str]:
@@ -454,16 +521,16 @@ def _native_runtime_source(runtime_features: set[str] | None = None, ir_text: st
     # 根符号直接扫 IR 文本：里面每个 @sa_xxx 引用都是实打实的调用点，
     # 比从生成器内部传 used_runtime 出来更直接，也不会漏掉运行时自己的间接依赖。
     from ..backend.c_runtime import RUNTIME_HEADER, RUNTIME_SOURCE
-    from ..backend.runtime_slicer import runtime_impl_for, runtime_symbols_in
+    from ..backend.runtime_slicer import runtime_impl_for, runtime_symbols_in_ir
 
-    macros = {"net": "SA_ENABLE_NET", "tls": "SA_ENABLE_TLS", "file": "SA_ENABLE_FILE", "desktop": "SA_ENABLE_DESKTOP", "binary": "SA_ENABLE_BINARY", "list": "SA_ENABLE_LIST", "map": "SA_ENABLE_MAP", "container": "SA_ENABLE_CONTAINER", "gui": "SA_ENABLE_GUI", "async": "SA_ENABLE_ASYNC"}
+    macros = {"net": "SA_ENABLE_NET", "tls": "SA_ENABLE_TLS", "file": "SA_ENABLE_FILE", "desktop": "SA_ENABLE_DESKTOP", "binary": "SA_ENABLE_BINARY", "list": "SA_ENABLE_LIST", "map": "SA_ENABLE_MAP", "container": "SA_ENABLE_CONTAINER", "gui": "SA_ENABLE_GUI", "draw": "SA_ENABLE_DRAW", "async": "SA_ENABLE_ASYNC"}
     features = runtime_features or set()
     lines = [f"#define {macros[feature]}" for feature in sorted(features) if feature in macros]
     prefix = "" if not lines else "\n".join(lines) + "\n"
     if ir_text is None:
         impl = RUNTIME_SOURCE
     else:
-        impl = runtime_impl_for(runtime_symbols_in(ir_text), features).replace("static ", "")
+        impl = runtime_impl_for(runtime_symbols_in_ir(ir_text), features).replace("static ", "")
     return prefix + RUNTIME_HEADER + "\n" + impl
 
 
@@ -485,7 +552,7 @@ def missing_compiler_error(target: str | None, native: bool = False) -> SonCompi
 def find_c_compiler(target: str | None = None) -> str | None:
     if normalize_target(target) != host_target():
         return "zig" if shutil.which("zig") else None
-    
+
     if sys.platform == "win32":
         for name in ("gcc", "clang", "zig", "cl"):
             path = shutil.which(name)
@@ -525,6 +592,9 @@ def run_native_compiler(
     libs: list[Path] | None = None,
     link_libs: list[str] | None = None,
     extra_args: list[str] | None = None,
+    *,
+    runtime_features: set[str] | None = None,
+    runtime_dlls: list[Path] | None = None,
 ) -> None:
     exe_path.parent.mkdir(parents=True, exist_ok=True)
     sources = [str(ir_path), *(str(p) for p in extra_sources or [])]
@@ -533,7 +603,9 @@ def run_native_compiler(
     selected_link_libs = [lib for lib in link_libs or [] if lib != "m" or "windows" not in normalize_target(target)]
     link_lib_args = _link_lib_args(selected_link_libs, compiler)
     rpath_args = rpath_flags(libs or [], normalize_target(target))
-    passthrough = extra_args or []
+    draw_args, draw_dll = draw_build_args(runtime_features, target)
+    module_dlls = draw_module_dlls(runtime_dlls or [], draw_dll)
+    passthrough = [*(extra_args or []), *draw_args]
     gc_compile, gc_link = gc_section_flags(compiler, normalize_target(target))
     # runtime 的 SYMBOL 求值和化简会调 pow/log/exp/sin/cos/tan/sqrt。glibc 把它们放在
     # 单独的 libm 里，不显式链接就是一串 undefined reference——C 后端一直带着 -lm，
@@ -543,15 +615,20 @@ def run_native_compiler(
     math_lib = [] if "windows" in normalize_target(target) else ["-lm"]
     if compiler == "zig":
         target_args = ["-target", normalize_target(target)] if target else []
-        command = ["zig", "cc", *target_args, *sources, *lib_args, "-O2", "-D_CRT_SECURE_NO_WARNINGS", *gc_compile, *rpath_args, *link_lib_args, *gc_link, *passthrough, "-o", str(exe_path), *math_lib]
+        driver = ["zig", "cc", *target_args]
     else:
         target_args = ["--target", normalize_target(target)] if target else []
-        command = [compiler, *target_args, *sources, *lib_args, "-O2", "-D_CRT_SECURE_NO_WARNINGS", *gc_compile, *rpath_args, *link_lib_args, *gc_link, *passthrough, "-o", str(exe_path), *math_lib]
-    proc = subprocess.run(command, text=True, capture_output=True)
-    if proc.returncode != 0:
-        output = (proc.stdout + proc.stderr).strip()
-        output = _with_tls_dependency_hint(output, link_libs or [], target)
-        raise SonCompileError(f"native 后端编译失败:\n{output}")
+        driver = [compiler, *target_args]
+    with draw_build_output(exe_path, draw_dll) as link_path:
+        command = [*driver, *sources, *lib_args, "-O2", "-D_CRT_SECURE_NO_WARNINGS", *gc_compile,
+                   *rpath_args, *link_lib_args, *gc_link, *passthrough, "-o", str(link_path), *math_lib]
+        proc = subprocess.run(command, text=True, capture_output=True)
+        if proc.returncode != 0:
+            output = (proc.stdout + proc.stderr).strip()
+            output = _with_tls_dependency_hint(output, link_libs or [], target)
+            raise SonCompileError(f"native 后端编译失败:\n{output}")
+    for dll in module_dlls:
+        shutil.copy2(dll, exe_path.parent / dll.name)
 
 
 def run_c_compiler(
@@ -563,6 +640,10 @@ def run_c_compiler(
     link_libs: list[str] | None = None,
     target: str | None = None,
     extra_args: list[str] | None = None,
+    *,
+    source_dirs: list[Path] | None = None,
+    runtime_features: set[str] | None = None,
+    runtime_dlls: list[Path] | None = None,
 ) -> None:
     exe_path.parent.mkdir(parents=True, exist_ok=True)
     c_args = [str(path) for path in c_paths]
@@ -571,29 +652,38 @@ def run_c_compiler(
     # 变成一个不存在的 m.lib —— MSVC ABI 压根没有它，lld-link 会直接报 could not open。
     selected_link_libs = [lib for lib in link_libs or [] if lib != "m" or "windows" not in normalize_target(target)]
     link_lib_args = _link_lib_args(selected_link_libs, compiler)
-    include_args = [f"-I{include_dir}"] if include_dir is not None else []
+    include_dirs = dict.fromkeys([include_dir, *(source_dirs or [])])
+    include_dirs.pop(None, None)
+    include_args = [f"-I{directory}" for directory in include_dirs]
     rpath_args = rpath_flags(libs or [], normalize_target(target))
-    passthrough = extra_args or []
+    draw_args, draw_dll = draw_build_args(runtime_features, target)
+    module_dlls = draw_module_dlls(runtime_dlls or [], draw_dll)
+    passthrough = [*(extra_args or []), *draw_args]
     gc_compile, gc_link = gc_section_flags(compiler, normalize_target(target))
-    if compiler == "zig":
-        target_args = ["-target", normalize_target(target)] if target else []
-        command = [compiler, "cc", *target_args, *c_args, *lib_args, "-O2", "-std=c11", *gc_compile, *include_args, *rpath_args, *link_lib_args, *gc_link, *passthrough, "-o", str(exe_path)]
-    elif compiler == "cl":
-        cl_include = [f"/I{include_dir}"] if include_dir is not None else []
-        # /OPT:REF 是链接器选项，必须排在 /link 之后并收尾
-        command = [compiler, "/nologo", *gc_compile, *cl_include, *c_args, *lib_args, *link_lib_args, f"/Fe:{exe_path}", *gc_link]
-    else:
-        # 和 native 那条同一条理由：MSVC ABI 没有 m.lib，给 clang 传 -lm 会让
-        # lld-link 直接报 "could not open 'm.lib'"（Windows 的 CRT 自带数学函数）。
-        math_lib = [] if "windows" in normalize_target(target) else ["-lm"]
-        command = [compiler, *c_args, *lib_args, "-O2", "-std=c11", *gc_compile, *include_args, *rpath_args, *link_lib_args, *gc_link, *passthrough, "-o", str(exe_path), *math_lib]
+    with draw_build_output(exe_path, draw_dll) as link_path:
+        if compiler == "zig":
+            target_args = ["-target", normalize_target(target)] if target else []
+            command = [compiler, "cc", *target_args, *c_args, *lib_args, "-O2", "-std=c11", *gc_compile,
+                       *include_args, *rpath_args, *link_lib_args, *gc_link, *passthrough, "-o", str(link_path)]
+        elif compiler == "cl":
+            cl_include = [f"/I{directory}" for directory in include_dirs]
+            # /OPT:REF 是链接器选项，必须排在 /link 之后并收尾
+            command = [compiler, "/nologo", *gc_compile, *cl_include, *c_args, *lib_args, *link_lib_args,
+                       *draw_args, f"/Fe:{link_path}", *gc_link]
+        else:
+            # Windows 的 CRT 已有数学函数，MSVC ABI 没有 m.lib。
+            math_lib = [] if "windows" in normalize_target(target) else ["-lm"]
+            command = [compiler, *c_args, *lib_args, "-O2", "-std=c11", *gc_compile, *include_args,
+                       *rpath_args, *link_lib_args, *gc_link, *passthrough, "-o", str(link_path), *math_lib]
 
-    proc = subprocess.run(command, text=True, capture_output=True)
-    if proc.returncode != 0:
-        output = (proc.stdout + proc.stderr).strip()
-        output = _with_tls_dependency_hint(output, link_libs or [], target)
-        output = _with_sa_line_hints(output, c_paths)
-        raise SonCompileError(f"C 编译失败:\n{output}")
+        proc = subprocess.run(command, text=True, capture_output=True)
+        if proc.returncode != 0:
+            output = (proc.stdout + proc.stderr).strip()
+            output = _with_tls_dependency_hint(output, link_libs or [], target)
+            output = _with_sa_line_hints(output, c_paths)
+            raise SonCompileError(f"C 编译失败:\n{output}")
+    for dll in module_dlls:
+        shutil.copy2(dll, exe_path.parent / dll.name)
 
 
 # gcc/clang: `path.c:123:5: error ...`；MSVC cl: `path.c(123): error C2065 ...`
@@ -720,6 +810,5 @@ def rpath_flags(libs: list[Path], target: str) -> list[str]:
     return ["-Wl,-rpath,$ORIGIN"]
 
 
-def source_has_user_modules(source_path: Path) -> bool:
-    program = parse_program(source_path.read_text(encoding="utf-8-sig"))
+def _has_user_modules(program: ast.Program) -> bool:
     return any(use.module not in BUILTIN_MODULES for use in program.uses)

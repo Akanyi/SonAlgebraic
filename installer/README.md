@@ -13,6 +13,8 @@ Python 的 `sonc.exe`，配上文档、示例、VSCode 扩展，以及 C 工具�
 离线版只内置 x64：为一个小众架构给每一份包再塞 90 MB 不值得。两种包装完的
 `toolchain/` 布局完全一样，`sonc doctor` 看不出区别。
 
+两个安装包均带 [交互画布示例](../examples/platform/draw_canvas.sa)。要编译绘制程序，另行配置 [SDL3 开发包](../docs/08-stdlib.md#sysdraw-桌面-2d-绘制)和 `SADK_SDL3_ROOT`。
+
 ## 构建
 
 ```powershell
@@ -57,9 +59,9 @@ URL、SHA-256 和字节数都在 `sadk.iss` 顶部的 `#define` 里，**那是�
 
 `.github/workflows/installer.yml` 在 Windows runner 上把两种形态都构一遍：
 
-- push / PR：产物作为 artifact 上传
+- 推送 `main` 或提交 PR：产物作为 artifact 上传
 - 手动触发 workflow：额外验证离线包的安装、编译运行和卸载，供打标签前验收
-- 打 `v*` tag：离线包实装验证通过后，额外传到 GitHub Release
+- 推送 `v*` 标签：核对标签与编译器版本、完成离线包实装验证，再以 `docs/releases/<标签>.md` 为发布说明，将两份安装包上传到 GitHub Release
 - zig 归档用 `actions/cache` 缓存，缓存键是 `sadk.iss` 的哈希，所以升级 zig 会自然让键失效
 
 ## 文件
@@ -80,6 +82,7 @@ URL、SHA-256 和字节数都在 `sadk.iss` 顶部的 `#define` 里，**那是�
 python installer/smoke.py                # 用现成的包，只装文件
 python installer/smoke.py --build        # 先构建再测
 python installer/smoke.py --with-zig     # 连 zig 在线下载和工具链隔离一起测（多下约 93 MB）
+python installer/smoke.py --bundled      # 验证离线包与随包 Zig
 python installer/smoke.py --integration  # 连 PATH / 文件关联一起测（会动注册表，测完校验恢复）
 python installer/smoke.py --keep         # 跑完不卸载，留着人工看
 ```

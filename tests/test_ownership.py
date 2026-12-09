@@ -387,9 +387,10 @@ def test_native_ir_move_stores_null_and_borrow_skips_free() -> None:
     ir = generate_native_llvm_ir(check_program(parse_program(_main(
         "20 DIM a AS STRING AS VAR\n30 DIM b AS STRING AS VAR\n40 a m= b\n50 DIM v AS STRING AS VAR\n60 v f= a\n70 PRINT v"
     ))))
-    assert "store ptr null, ptr %sa_b.addr" in ir
+    reset_source = "store ptr zeroinitializer, ptr %sa_b.addr"
+    assert reset_source in ir
     # v 只在借用前 free 过一次（初始空串），函数尾不再 free
-    tail = ir[ir.find("store ptr null, ptr %sa_b.addr"):]
+    tail = ir[ir.find(reset_source):]
     loads_of_v = [line for line in tail.splitlines() if "load ptr, ptr %sa_v.addr" in line]
     frees = tail.count("call void @free(")
     # 尾部清理：a、b 各一次 + 借用前 v 一次 = 3，借用后 v 不再释放

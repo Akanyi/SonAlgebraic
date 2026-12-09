@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from ...analysis.semantics import CheckedProgram
-from ...analysis.typesys import BUILTIN_MODULES, is_managed_resource, is_string, is_sub_ptr, is_sub_type, is_symbol
+from ...analysis.typesys import BUILTIN_MODULES, is_managed_container, is_managed_resource, is_string, is_sub_ptr, is_sub_type, is_symbol
 from ...core import ast
 from ...core.errors import SonCompileError
 from ...core.names import module_symbol_prefix, split_module_member
 from .base import NativeGenBase, VarSlot, sub_gosub_lines
 from .builtins import BuiltinsMixin
+from .containers import ContainersMixin
 from .coroutines import CoroutinesMixin
 from .entities import EntitiesMixin
 from .exprs import ExprsMixin
@@ -16,7 +17,7 @@ from .stmts import StmtsMixin
 from .types import TypesMixin
 
 
-class NativeLLVMGen(CoroutinesMixin, PromiseMixin, BuiltinsMixin, StmtsMixin, ExprsMixin, EntitiesMixin, TypesMixin, NativeGenBase):
+class NativeLLVMGen(CoroutinesMixin, PromiseMixin, BuiltinsMixin, ContainersMixin, StmtsMixin, ExprsMixin, EntitiesMixin, TypesMixin, NativeGenBase):
     """直接生成 LLVM IR；仍按特性分阶段追齐 C 后端。"""
 
     def __init__(self, checked: CheckedProgram, main_init_calls: list[str] | None = None, main_free_calls: list[str] | None = None) -> None:
@@ -45,6 +46,7 @@ class NativeLLVMGen(CoroutinesMixin, PromiseMixin, BuiltinsMixin, StmtsMixin, Ex
         self.used_c_funcs: dict[str, ast.CFunctionDecl] = {}
         self.used_external_subs: dict[str, ast.Subroutine] = {}
         self.used_external_consts: dict[str, ast.Declaration] = {}
+        self.container_value_ops: dict[tuple[str, str | None], list[str]] = {}
         # 资源作用域栈：每个作用域记录本层登记的 owned 堆资源 slot（目前是字符串）。
         # 函数入口/块入口压栈，块正常退出释放本层，RETURN/函数末尾释放所有活跃层。
         # 复刻 C 后端 local_resource_stack 的确定性清理模型。
@@ -73,6 +75,9 @@ class NativeLLVMGen(CoroutinesMixin, PromiseMixin, BuiltinsMixin, StmtsMixin, Ex
             "%SaError = type { i32, ptr, ptr, i32, ptr }",
             "%SaCoroBase = type { i32, ptr, ptr, i64, i64 }",
         ]
+        if self.container_value_ops:
+            # size_t has pointer size and alignment on the native C targets.
+            header.append("%SaValueOps = type { ptr, i32, ptr, ptr }")
         header.extend(self.entity_type_declarations())
         header.extend(self.async_type_declarations)
         header.extend(["", "declare i32 @printf(ptr, ...)"])
@@ -100,6 +105,9 @@ class NativeLLVMGen(CoroutinesMixin, PromiseMixin, BuiltinsMixin, StmtsMixin, Ex
         chunks.extend(self.string_constant_lines())
         if self.string_constants:
             chunks.append("")
+        for ops in self.container_value_ops.values():
+            chunks.extend(ops)
+            chunks.append("")
         chunks.extend(sub_chunks)
         chunks.append(main_chunk)
         return "\n".join(chunks).rstrip() + "\n"
@@ -113,8 +121,6 @@ class NativeLLVMGen(CoroutinesMixin, PromiseMixin, BuiltinsMixin, StmtsMixin, Ex
         for sub in self.checked.program.subs:
             self.require_supported_type(sub.return_type, sub.line_no, allow_void=True)
             for param in sub.params:
-                if sub.is_async and param.type_spec.array_size is not None:
-                    raise SonCompileError("native ASYNC SUB 暂不支持数组按值参数", param.line_no)
                 self.require_supported_type(param.type_spec, param.line_no)
             for stmt in sub.body:
                 self.require_supported_stmt(stmt)
@@ -131,6 +137,9 @@ class NativeLLVMGen(CoroutinesMixin, PromiseMixin, BuiltinsMixin, StmtsMixin, Ex
             self.require_supported_type(self.array_element_type(type_spec), line_no)
             return
         if type_spec.name in {"NUM", "BOOL", "STRING", "CPTR", "SYMBOL", "ERROR", "ENTITY", "HANDLE"}:
+            return
+        if is_managed_container(type_spec) and type_spec.inner is not None:
+            self.require_supported_type(type_spec.inner, line_no)
             return
         if type_spec.name == "PROMISE" and type_spec.inner is not None:
             self.require_supported_type(type_spec.inner, line_no, allow_void=True)
@@ -241,6 +250,9 @@ class NativeLLVMGen(CoroutinesMixin, PromiseMixin, BuiltinsMixin, StmtsMixin, Ex
                 self.emit(f"  store {self.llvm_type(param.type_spec)} zeroinitializer, ptr {ptr}")
                 self.emit_entity_init(ptr, param.type_spec)
                 self.emit_entity_copy(ptr, source, param.type_spec)
+                self.register_owned(slot)
+            elif param.type_spec.name == "PROMISE":
+                self.emit(f"  store {self.llvm_type(param.type_spec)} %{name}, ptr {ptr}")
                 self.register_owned(slot)
             else:
                 self.emit(f"  store {self.llvm_type(param.type_spec)} %{name}, ptr {ptr}")
@@ -405,7 +417,7 @@ class NativeLLVMGen(CoroutinesMixin, PromiseMixin, BuiltinsMixin, StmtsMixin, Ex
         if module is None:
             return None
         const = module.consts.get(member.lower())
-        if const is None:
+        if const is None or const.visibility != "PUBLIC":
             return None
         symbol = f"{module_symbol_prefix(module.module)}_const_{const.name.lower()}"
         self.used_external_consts[symbol] = const

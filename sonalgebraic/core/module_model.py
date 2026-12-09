@@ -22,6 +22,7 @@ class ModuleUnit(BaseModel):
     h_path: str
     lib_path: str | None = None
     dll_path: str | None = None
+    extra_libs: list[str] = Field(default_factory=list)
     target: str | None = None
     link_libs: list[str] = Field(default_factory=list)
     runtime_features: list[str] = Field(default_factory=list)

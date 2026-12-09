@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ...analysis.typesys import callable_symbol_type, is_bool, is_error, is_managed_resource, is_numeric, is_sub_ptr, is_sub_type, is_symbol, same_type_spec, sub_signature
+from ...analysis.typesys import callable_symbol_type, is_bool, is_error, is_managed_resource, is_sub_ptr, is_sub_type, is_symbol, same_type_spec, sub_signature
 from ...core import ast
 from ...core.errors import SonCompileError
 from .base import LLVMValue, NativeGenBase, VarSlot
@@ -155,6 +155,10 @@ class StmtsMixin(NativeGenBase):
         if is_error(stmt.type_spec):
             self.emit(f"  store {self.llvm_type(stmt.type_spec)} zeroinitializer, ptr {ptr}")
             self.register_owned(slot)
+            if stmt.expr is not None:
+                self.begin_stmt()
+                self.assign_error(ptr, stmt.expr, stmt.type_spec)
+                self.end_stmt()
             return
         if self.is_entity_scalar(stmt.type_spec):
             self.emit(f"  store {self.llvm_type(stmt.type_spec)} zeroinitializer, ptr {ptr}")
@@ -182,21 +186,25 @@ class StmtsMixin(NativeGenBase):
             self.end_stmt()
 
     def ownership_assign_stmt(self, stmt: ast.Assign) -> None:
-        """`a f= b` / `a m= b`：与 C 后端同一套思路——按 llvm_type 整体 load/store，不深拷贝；
+        """`a f= b` / `a m= b`：按 llvm_type 整体 load/store，不深拷贝；
         move 把源清零（源保持登记，块尾 free(null) / 清零 ERROR 都安全），borrow 把目标从本块
-        登记里摘掉（语义层保证目标与借用语句同块 DIM，所以一定在 scope_resources[-1]）。"""
-        assert isinstance(stmt.target, ast.VarRef) and isinstance(stmt.expr, ast.VarRef)
+        登记里摘掉。容器 BORROW 先取出视图，再释放目标原来持有的值。"""
+        assert isinstance(stmt.target, ast.VarRef)
         target_ptr, target_type = self.varref_ptr(stmt.target.name, stmt.line_no)
-        source_ptr, _ = self.varref_ptr(stmt.expr.name, stmt.line_no)
         self.emit(self.source_comment(stmt.line_no))
-        self.emit_free_slot(VarSlot(stmt.target.name, target_type, target_ptr))
         llvm_ty = self.llvm_type(target_type)
-        value = self.next_temp()
-        self.emit(f"  {value} = load {llvm_ty}, ptr {source_ptr}")
+        if isinstance(stmt.expr, ast.VarRef):
+            source_ptr = self.lvalue_ptr(stmt.expr)
+            value = self.next_temp()
+            self.emit(f"  {value} = load {llvm_ty}, ptr {source_ptr}")
+        else:
+            source_ptr = None
+            value = self.expr(stmt.expr).value
+        self.emit_free_slot(VarSlot(stmt.target.name, target_type, target_ptr))
         self.emit(f"  store {llvm_ty} {value}, ptr {target_ptr}")
         if stmt.mode == "move":
-            empty = "null" if llvm_ty == "ptr" else "zeroinitializer"
-            self.emit(f"  store {llvm_ty} {empty}, ptr {source_ptr}")
+            assert source_ptr is not None
+            self.emit(f"  store {llvm_ty} zeroinitializer, ptr {source_ptr}")
             return
         key = stmt.target.name.lower()
         self.scope_resources[-1] = [slot for slot in self.scope_resources[-1] if slot.name.lower() != key]
@@ -235,30 +243,15 @@ class StmtsMixin(NativeGenBase):
             self.store_callable(target_ptr, self.expr(stmt.expr))
             return
         if is_error(target_type):
-            value = self.cast_value(self.expr(stmt.expr), target_type)
-            source = self.alloca("%SaError")
-            self.emit(f"  store %SaError {value.value}, ptr {source}")
-            # sa_set_error 先 free 旧消息，不可直接拿别名源；先复制独立快照。
-            copy = self.alloca("%SaError")
-            self.emit(f"  store %SaError zeroinitializer, ptr {copy}")
-            self.use_runtime("sa_set_error")
-            self.use_runtime("sa_error_clear")
-            self.emit(f"  call void @sa_set_error(ptr {copy}, ptr {source})")
-            self.emit(f"  call void @sa_error_clear(ptr {target_ptr})")
-            result = self.next_temp()
-            self.emit(f"  {result} = load %SaError, ptr {copy}")
-            self.emit(f"  store %SaError {result}, ptr {target_ptr}")
-            self.emit(f"  store %SaError zeroinitializer, ptr {copy}")
+            self.assign_error(target_ptr, stmt.expr, target_type)
             return
         if self.is_entity_scalar(target_type) and self.type_has_managed_resources(target_type):
             self.store_entity(target_ptr, stmt.expr, target_type)
             return
         value = self.cast_value(self.expr(stmt.expr), target_type)
-        if is_managed_resource(target_type):
+        if is_managed_resource(target_type) or target_type.name == "PROMISE":
             self.adopt_temp_cleanup(value.value, target_type)
             self.emit_free_slot(VarSlot("", target_type, target_ptr))
-        elif target_type.name == "PROMISE":
-            self.adopt_temp_cleanup(value.value, target_type)
         if self.is_string_scalar(target_type):
             self.store_string(target_ptr, value)
             return
@@ -279,6 +272,26 @@ class StmtsMixin(NativeGenBase):
     def store_callable(self, target_ptr: str, value: LLVMValue) -> None:
         self.use_runtime("sa_callable_set")
         self.emit(f"  call void @sa_callable_set(ptr {target_ptr}, ptr {value.value})")
+
+    def assign_error(self, target_ptr: str, expr: ast.Expr, target_type: ast.TypeSpec) -> None:
+        value = self.cast_value(self.expr(expr), target_type)
+        self.use_runtime("sa_error_clear")
+        if self.adopt_temp_cleanup(value.value, target_type):
+            self.emit(f"  call void @sa_error_clear(ptr {target_ptr})")
+            self.emit(f"  store %SaError {value.value}, ptr {target_ptr}")
+            return
+        source = self.alloca("%SaError")
+        self.emit(f"  store %SaError {value.value}, ptr {source}")
+        # sa_set_error 先 free 旧消息，不可直接拿别名源；先复制独立快照。
+        copy = self.alloca("%SaError")
+        self.emit(f"  store %SaError zeroinitializer, ptr {copy}")
+        self.use_runtime("sa_set_error")
+        self.emit(f"  call void @sa_set_error(ptr {copy}, ptr {source})")
+        self.emit(f"  call void @sa_error_clear(ptr {target_ptr})")
+        result = self.next_temp()
+        self.emit(f"  {result} = load %SaError, ptr {copy}")
+        self.emit(f"  store %SaError {result}, ptr {target_ptr}")
+        self.emit(f"  store %SaError zeroinitializer, ptr {copy}")
 
     def new_sub_stmt(self, stmt: ast.NewSub) -> None:
         self.emit(self.source_comment(stmt.line_no))
@@ -329,6 +342,9 @@ class StmtsMixin(NativeGenBase):
         self.emit('  call i32 (ptr, ...) @printf(ptr @.sa_fmt_newline)')
 
     def emit_print_value(self, value: LLVMValue, newline: bool) -> None:
+        if is_error(value.type_spec or ast.TypeSpec("VOID")):
+            self.emit_print_value(LLVMValue("ptr", self.error_message(value), ast.TypeSpec("STRING")), newline=newline)
+            return
         if value.type_name == "i1":
             extended = self.next_temp()
             self.emit(f"  {extended} = zext i1 {value.value} to i64")
@@ -345,9 +361,6 @@ class StmtsMixin(NativeGenBase):
             self.emit(f"  call i32 (ptr, ...) @printf(ptr {fmt}, double {value.value})")
             return
         if value.type_name == "ptr":
-            if is_error(value.type_spec or ast.TypeSpec("VOID")):
-                self.emit_print_value(LLVMValue("ptr", self.error_message_ptr(value.value), ast.TypeSpec("STRING")), newline=newline)
-                return
             if is_symbol(value.type_spec or ast.TypeSpec("VOID")):
                 self.use_runtime("sa_symbol_to_string")
                 self.use_runtime("free")
@@ -390,6 +403,7 @@ class StmtsMixin(NativeGenBase):
             external_name = self.sub_name(stmt.name)
         is_external = external is not None
         args = self.call_args(sub, stmt.args, c_abi=is_external)
+        self.adopt_promise_arguments(sub.params, args)
         if self.has_active_resources() or (self.temp_cleanup and self.temp_cleanup[-1]):
             self.wrap_call_with_throw_cleanup(external_name, sub, args, raw_name=True, c_abi=is_external)
             return
@@ -465,25 +479,24 @@ class StmtsMixin(NativeGenBase):
     def input_stmt(self, stmt: ast.Input) -> None:
         self.emit(self.source_comment(stmt.line_no))
         prompt = self.expr(stmt.prompt)
-        self.emit_print_value(prompt, newline=False)
         target = self.slot(stmt.target, stmt.line_no)
-        buf = self.alloca("[4096 x i8]")
-        self.use_runtime("sa_read_line")
-        self.emit(f"  call void @sa_read_line(ptr {buf}, i64 4096)")
+        line = self.next_temp()
+        self.use_runtime("sa_input_line")
+        self.emit(f"  {line} = call ptr @sa_input_line(ptr {prompt.value})")
+        self.register_temp_cleanup(line, ast.TypeSpec("STRING"))
         if self.is_string_scalar(target.type_spec):
-            self.use_runtime("sa_set_string")
-            self.emit(f"  call void @sa_set_string(ptr {target.ptr}, ptr {buf})")
+            self.store_string(target.ptr, LLVMValue("ptr", line, ast.TypeSpec("STRING")))
             return
-        if is_numeric(target.type_spec):
+        raw = self.next_temp()
+        if target.type_spec.subtype == "LONG":
+            self.use_runtime("sa_input_long")
+            self.emit(f"  {raw} = call i64 @sa_input_long(ptr {line})")
+            self.emit(f"  store i64 {raw}, ptr {target.ptr}")
+        else:
             self.use_runtime("sa_number")
-            raw = self.next_temp()
-            self.emit(f"  {raw} = call double @sa_number(ptr {buf})")
-            # sa_number 统一给 double，按目标子类型收窄（LONG→fptosi、FLOAT→fptrunc），
-            # 否则 FLOAT 槽位会被 store double 撑爆类型
+            self.emit(f"  {raw} = call double @sa_number(ptr {line})")
             value = self.cast_value(LLVMValue("double", raw, ast.TypeSpec("NUM", "DOUBLE")), target.type_spec)
             self.emit(f"  store {value.type_name} {value.value}, ptr {target.ptr}")
-            return
-        raise SonCompileError("IO.INPUT 当前只支持 STRING 和 NUM", stmt.line_no)
 
     def try_catch_stmt(self, stmt: ast.TryCatch) -> None:
         self.emit(self.source_comment(stmt.line_no))
@@ -491,6 +504,7 @@ class StmtsMixin(NativeGenBase):
         if sub is None:
             raise SonCompileError(f"native 后端暂不支持外部 TRY CALL: {stmt.call_name}", stmt.line_no)
         args = self.call_args(sub, stmt.args)
+        self.adopt_promise_arguments(sub.params, args)
         env = self.next_temp()
         frame = self.next_temp()
         sj = self.next_temp()

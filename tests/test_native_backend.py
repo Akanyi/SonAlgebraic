@@ -409,7 +409,8 @@ def test_native_backend_string_arrays_are_leak_free() -> None:
 
 # --- SYMBOL 代数 ---
 
-_SYMBOL_SOURCE = """10 DIM f AS SYMBOL AS VAR
+_SYMBOL_SOURCE = """5 USE SYS.MATH AS M
+10 DIM f AS SYMBOL AS VAR
 20 DIM df AS SYMBOL AS VAR
 30 DIM x AS NUM AS LONG AS VAR
 40 DIM at3 AS NUM AS DOUBLE AS VAR
@@ -423,6 +424,7 @@ _SYMBOL_SOURCE = """10 DIM f AS SYMBOL AS VAR
 120 PRINT F"f(3) = {at3}"
 130 f = f * x + 1
 140 PRINT F"self = {f}"
+145 PRINT EVAL(M.POW(SUBST(f, "x", 1), 2))
 150 .ENDSUB
 160 CALL main
 170 END
@@ -455,6 +457,7 @@ def test_native_backend_symbol_runs() -> None:
             "f'(x) = ((x + x) + 2)",
             "f(3) = 15",
             "self = ((((x * x) + (2 * x)) * x) + 1)",
+            "16",
         ]
 
 
@@ -513,8 +516,8 @@ def test_native_ir_gosub_input_cls_use_runtime_and_switch() -> None:
 """
     ir = compile_native_ir(source)
     assert "call void @sa_cls()" in ir
-    assert "call void @sa_read_line(" in ir
-    assert "alloca [4096 x i8]" in ir
+    assert "call ptr @sa_input_line(" in ir
+    assert "call i64 @sa_input_long(" in ir
     assert "alloca [64 x i64]" in ir
     assert "switch i64" in ir
     assert "sa_gosub_return_80" in ir

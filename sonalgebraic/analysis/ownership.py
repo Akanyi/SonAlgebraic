@@ -54,7 +54,7 @@ def _frame_owns(kind: str, type_spec: ast.TypeSpec) -> bool:
     if kind == "local":
         return True
     if kind == "param":
-        return is_string(type_spec) or type_spec.name == "ENTITY" or is_sub_type(type_spec) or is_promise(type_spec) or is_error(type_spec)
+        return is_string(type_spec) or type_spec.name == "ENTITY" or is_sub_type(type_spec) or is_promise(type_spec)
     return False
 
 
@@ -81,6 +81,24 @@ def _has_jumps(body: list[ast.Stmt]) -> bool:
             return True
         if any(_has_jumps(inner) for inner in _child_bodies(stmt)):
             return True
+    return False
+
+
+def _has_non_promise_explicit_resources(
+    sub: ast.Subroutine,
+    symbols: dict[str, Symbol],
+    entities: dict[str, ast.EntityDef],
+    external_modules: dict[str, ModuleExports],
+) -> bool:
+    kinds = [sub.return_type, *(param.type_spec for param in sub.params),
+             *(symbol.type_spec for symbol in symbols.values()),
+             *(stmt.type_spec for stmt in walk_statements(sub.body) if isinstance(stmt, ast.LocalDeclaration))]
+    for kind in kinds:
+        try:
+            if has_explicit_resources(kind, entities, external_modules):
+                return True
+        except SonCompileError:
+            pass
     return False
 
 
@@ -140,6 +158,7 @@ class _Walker:
         self.c_funcs = c_funcs
         self.uses = uses
         self.explicit_resources = sub_has_explicit_resources(sub, symbols, entities, external_modules)
+        self.strict_gosub_forbidden = _has_non_promise_explicit_resources(sub, symbols, entities, external_modules)
         self.has_jumps = _has_jumps(sub.body)
         self.graph = ScopeGraph.for_body(sub.body, protected=self.explicit_resources)
         self.checked_jumps = self.graph.protected and not any(isinstance(stmt, ast.Gosub) for stmt in walk_statements(sub.body))
@@ -165,7 +184,7 @@ class _Walker:
         self.declared_stack: list[list[str]] = []
 
     def run(self) -> None:
-        if self.explicit_resources and any(isinstance(stmt, ast.Gosub) for stmt in walk_statements(self.sub.body)):
+        if self.strict_gosub_forbidden and any(isinstance(stmt, ast.Gosub) for stmt in walk_statements(self.sub.body)):
             raise SonCompileError("含显式托管资源的 SUB 暂不支持 GOSUB，请使用 SUB 调用", self.sub.line_no)
         for param in self.sub.params:
             if not is_promise(param.type_spec) and self.move_only(param.type_spec) and not param.by_ref:
@@ -370,6 +389,9 @@ class _Walker:
             if self.moved != incoming[0] or self.closed != incoming[2]:
                 raise SonCompileError("循环条件不能消费资源；下一次判断会再次访问已关闭或移动的值", stmt.line_no)
             self.loop_body(stmt.body)
+        elif isinstance(stmt, ast.Gosub):
+            if any(is_promise(self.scope[key].type_spec) for key in self.scope if key in self.info):
+                raise SonCompileError("含 PROMISE 的 SUB 暂不支持 GOSUB，请使用 SUB 调用", stmt.line_no)
         elif isinstance(stmt, ast.Goto) and self.checked_jumps:
             key = stmt.label.lower()
             if key in self.label_states:
@@ -393,8 +415,11 @@ class _Walker:
                         raise SonCompileError("RETURN 不能转出仍被 f= 借出的独占资源", stmt.line_no)
                     if "." in stmt.expr.name:
                         raise SonCompileError("独占字段请先 m= 移入局部变量再 RETURN", stmt.line_no)
+                    if is_promise(self.sub.return_type):
+                        self.moved.add(stmt.expr.name.lower())
                 else:
                     self.check_store(self.sub.return_type, stmt.expr)
+            return False
         elif isinstance(stmt, ast.AwaitStmt):
             self.read_expr(stmt.expr)
         return not isinstance(stmt, ast.Return | ast.CallRet | ast.ThrowNew | ast.ThrowVar)
@@ -464,36 +489,34 @@ class _Walker:
             )
 
         if stmt.mode == "move":
-            self.check_move(source, target_root, line)
+            self.check_move_source(source, line, "m=")
+            target_info = self.info[target_key]
+            if target_info.kind == "param" and not _frame_owns("param", self.scope[target_key].type_spec):
+                raise SonCompileError(f"m= 的目标不能是按值传入的 SYMBOL / ERROR 参数: {target_root}（本帧不持有它，释放旧值会动到调用方）", line)
             self.moved.add(source_path)
         else:
             self.check_borrow(source, target, target_root, line)
             self.borrowed[target_key] = source_key
         self.reinitialize(target)
 
-    def check_move(self, source: str, target_root: str, line: int) -> None:
+    def check_move_source(self, source: str, line: int, operation: str) -> None:
         source_key = source.split(".")[0].lower()
         info = self.info[source_key]
         source_type = self.scope[source_key].type_spec
         if info.kind == "global":
-            raise SonCompileError(f"m= 的源不能是全局变量: {source}（其他 SUB 仍可能访问它）", line)
+            raise SonCompileError(f"{operation} 的源不能是全局变量: {source}（其他 SUB 仍可能访问它）", line)
         if info.kind == "ref_param":
-            raise SonCompileError(f"m= 的源不能是 AS REF 参数: {source}（它属于调用方）", line)
+            raise SonCompileError(f"{operation} 的源不能是 AS REF 参数: {source}（它属于调用方）", line)
         if not info.mutable:
-            raise SonCompileError(f"m= 的源不能是 CONST: {source}", line)
+            raise SonCompileError(f"{operation} 的源不能是 CONST: {source}", line)
         if not _frame_owns(info.kind, source_type):
-            raise SonCompileError(f"m= 的源不能是按值传入的 SYMBOL / ERROR 参数: {source}（本帧不持有它的所有权）", line)
+            raise SonCompileError(f"{operation} 的源不能是按值传入的 SYMBOL / ERROR 参数: {source}（本帧不持有它的所有权）", line)
         if source_key in self.borrowed:
-            raise SonCompileError(f"借用来的变量不持有所有权，不能被 m= 移走: {source}", line)
+            raise SonCompileError(f"借用来的变量不持有所有权，不能被 {operation} 移走: {source}", line)
         if self.frozen(source_key):
-            raise SonCompileError(f"变量已被 f= 借出，不能被 m= 移走: {source}", line)
+            raise SonCompileError(f"变量已被 f= 借出，不能被 {operation} 移走: {source}", line)
         if self.loop_blocks and info.block < self.loop_blocks[-1]:
             raise SonCompileError(f"循环体内不能移走循环外声明的变量: {source}（下一轮迭代会读到已移走的值）", line)
-
-        target_info = self.info[target_root.lower()]
-        target_root_type = self.scope[target_root.lower()].type_spec
-        if target_info.kind == "param" and not _frame_owns("param", target_root_type):
-            raise SonCompileError(f"m= 的目标不能是按值传入的 SYMBOL / ERROR 参数: {target_root}（本帧不持有它，释放旧值会动到调用方）", line)
 
     def check_borrow(self, source: str, target: str, target_root: str, line: int) -> None:
         info = self.info[source.split(".")[0].lower()]
@@ -627,8 +650,18 @@ class _Walker:
         for index, arg in enumerate(args):
             kind = self.expr_type(arg)
             by_ref = index < len(params) and params[index].by_ref
-            if effect is not None and is_managed_resource(kind):
-                action = effect.argument(index)
+            action = effect.argument(index) if effect is not None else None
+            if action is ArgumentEffect.MOVE and is_managed_type(kind, self.entities, self.external_modules):
+                container = args[0]
+                assert isinstance(container, ast.VarRef) and isinstance(arg, ast.VarRef)
+                target, source = container.name.lower(), arg.name.lower()
+                if source == target or source.startswith(target + ".") or target.startswith(source + "."):
+                    raise SonCompileError(f"{name} 不能把容器自身或重叠字段作为移动源: {arg.name}", arg.line_no)
+                self.check_move_source(arg.name, arg.line_no, name)
+                # 成功时运行时清空源；失败时仍由源负责析构。两条路径都要先重新初始化才能使用。
+                self.moved.add(source)
+                continue
+            if action is not None and is_managed_resource(kind):
                 if not isinstance(arg, ast.VarRef):
                     raise SonCompileError("托管资源操作需要变量或字段；请先接管返回值", arg.line_no)
                 self.use(arg.name, arg.line_no, write=action is not ArgumentEffect.READ)

@@ -7,9 +7,12 @@
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import shutil
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -25,7 +28,6 @@ from sonalgebraic.analysis.semantics import check_program
 
 # C 工具链是否可用，供 e2e/ffi 测试做 skip 判定
 HAS_C_COMPILER = find_c_compiler() is not None
-import shutil
 
 
 def _is_native_gcc(path: str) -> bool:
@@ -34,8 +36,6 @@ def _is_native_gcc(path: str) -> bool:
     Cygwin gcc 定义 __CYGWIN__ 而非 _WIN32，编出的是 POSIX 目标——Win32 GUI、
     Schannel TLS、Winsock socket 全部失效。测试探针必须绕开它。
     """
-    import subprocess
-
     try:
         res = subprocess.run([path, "-dumpmachine"], capture_output=True, text=True, timeout=5)
         return "cygwin" not in res.stdout.lower()
@@ -74,6 +74,16 @@ requires_native_compiler = pytest.mark.skipif(
 requires_windows = pytest.mark.skipif(
     sys.platform != "win32", reason="只在 Windows 上有意义（import lib / DLL / Win32 API）"
 )
+
+
+def require_sdl3() -> None:
+    if sys.platform == "win32":
+        if not os.environ.get("SADK_SDL3_ROOT"):
+            pytest.skip("未设置 SADK_SDL3_ROOT")
+        return
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or subprocess.run([pkg_config, "--exists", "sdl3 >= 3.4.0"], timeout=15).returncode != 0:
+        pytest.skip("pkg-config 未找到 SDL 3.4 或更新的开发包")
 
 
 def build_temp(prefix: str, subdir: str = "native-tests") -> TemporaryDirectory[str]:

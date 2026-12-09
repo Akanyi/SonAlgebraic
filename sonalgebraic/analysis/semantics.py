@@ -9,10 +9,10 @@ from ..core.names import split_module_member
 from ..core.lines import LINT_OPTIONS
 from ..core.scopes import FunctionTable, InstanceScope, RuntimeScope, ScopeGraph, build_instance_scope, resolve_function_binding
 from ..core.walk import child_bodies as _child_bodies, walk_statements
-from .builtin_effects import builtin_effect
+from .builtin_effects import ArgumentEffect, builtin_effect
 from .resource_traits import element_copyable, handle_drop_function, has_explicit_resources, preset_value_ops, resource_traits
 from .ownership import check_ownership, is_managed_type, sub_has_explicit_resources
-from .typesys import BUILTIN_MODULES, VOID, callable_binding, callable_symbol_type, describe_type, is_callable_value, is_sub_ptr, is_sub_type, sub_signature, is_bool, is_cptr, is_error, is_handle, is_managed_handle, is_managed_resource, is_null, is_numeric, is_promise, is_ptr, is_string, is_symbol, resolve_binary_function, resolve_builtin_const, resolve_desktop_function, resolve_file_function, resolve_gui_function, resolve_list_function, resolve_managed_container_function, resolve_map_function, resolve_net_function, resolve_string_function, same_handle_kind, same_type_spec, type_of
+from .typesys import BOOL, BUILTIN_MODULES, LONG, VOID, callable_binding, callable_symbol_type, describe_type, is_callable_value, is_sub_ptr, is_sub_type, sub_signature, is_bool, is_cptr, is_error, is_handle, is_managed_container, is_managed_handle, is_managed_resource, is_null, is_numeric, is_promise, is_ptr, is_string, is_symbol, resolve_binary_function, resolve_builtin_const, resolve_desktop_function, resolve_draw_function, resolve_file_function, resolve_gui_function, resolve_list_function, resolve_managed_container_function, resolve_map_function, resolve_net_function, resolve_string_function, same_handle_kind, same_type_spec, type_of
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,7 @@ class Symbol:
     mutable: bool
     by_ref: bool = False
     declaration_id: int | None = None
+    is_global: bool = False
 
 
 @dataclass(frozen=True)
@@ -48,33 +49,31 @@ def check_program(
     require_main: bool = True,
     instance_name: str = "<main>",
 ) -> CheckedProgram:
-    external_modules = external_modules or {}
+    checked, diagnostics = analyze_program(program, external_modules, require_main, max_errors=1, instance_name=instance_name)
+    if diagnostics:
+        raise diagnostics[0]
+    assert checked is not None
+    return checked
+
+
+def _prepare_program(program: ast.Program, external_modules: dict[str, ModuleExports], instance_name: str) -> CheckedProgram:
+    external_modules = bind_external_modules(external_modules)
     uses = validate_uses(program, external_modules)
     c_headers = validate_c_headers(program)
     c_libs = validate_c_libs(program)
     c_funcs = collect_c_funcs(program, c_headers)
-    entities = collect_entities(program)
+    entities = collect_entities(program, uses, external_modules)
     validate_managed_ffi(c_funcs, entities, external_modules)
     enum_members = collect_enums(program)
     symbols = collect_symbols(program, entities, uses, external_modules, c_funcs)
     inject_enum_symbols(symbols, enum_members)
-    subs = collect_subs(program, uses, external_modules)
+    subs = collect_subs(program, entities, uses, external_modules)
+    validate_public_api_types(program, entities)
     runtime_scope, instance_scope = build_instance_scope(program, external_modules, c_funcs, instance_name)
     subs = FunctionTable(subs, instance_scope)
 
-    if require_main and "main" not in {name.lower() for name in subs}:
-        raise SonCompileError("程序必须定义 `SUB main AS PUBLIC AS VOID`")
-
-    scope_graphs: dict[str, ScopeGraph] = {}
-    for sub in program.subs:
-        scope_graphs[sub.name.lower()] = check_sub(sub, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
-    for stmt in program.top_level:
-        if not isinstance(stmt, ast.Call | ast.End | ast.NoOp):
-            raise SonCompileError("顶层只能放声明、SUB、CALL 和 END；可执行逻辑必须放进 SUB", stmt.line_no)
-        check_stmt(stmt, symbols, subs, entities, uses, external_modules, set(), c_headers, c_libs, c_funcs)
-
     return CheckedProgram(program, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs,
-                          enum_members, scope_graphs, runtime_scope, instance_scope)
+                          enum_members, runtime_scope=runtime_scope, instance_scope=instance_scope)
 
 
 def collect_program_diagnostics(
@@ -83,67 +82,69 @@ def collect_program_diagnostics(
     require_main: bool = True,
     max_errors: int = 50,
 ) -> list[SonCompileError]:
+    _, diagnostics = analyze_program(program, external_modules, require_main, max_errors)
+    return diagnostics
+
+
+def analyze_program(
+    program: ast.Program,
+    external_modules: dict[str, ModuleExports] | None = None,
+    require_main: bool = True,
+    max_errors: int = 50,
+    *,
+    instance_name: str = "<main>",
+) -> tuple[CheckedProgram | None, list[SonCompileError]]:
     diagnostics: list[SonCompileError] = []
     max_errors = max(1, max_errors)
-    external_modules = external_modules or {}
-
     try:
-        uses = validate_uses(program, external_modules)
-        c_headers = validate_c_headers(program)
-        c_libs = validate_c_libs(program)
-        c_funcs = collect_c_funcs(program, c_headers)
-        entities = collect_entities(program)
-        validate_managed_ffi(c_funcs, entities, external_modules)
-        enum_members = collect_enums(program)
-        symbols = collect_symbols(program, entities, uses, external_modules, c_funcs)
-        inject_enum_symbols(symbols, enum_members)
-        subs = collect_subs(program, uses, external_modules)
+        checked = _prepare_program(program, external_modules or {}, instance_name)
     except SonCompileError as exc:
-        diagnostics.append(exc)
-        return diagnostics
+        return None, [exc]
+    uses, subs, symbols, entities = checked.uses, checked.subs, checked.symbols, checked.entities
+    c_headers, c_libs, c_funcs = checked.c_headers, checked.c_libs, checked.c_funcs
+    external_modules = checked.external_modules
 
-    if require_main and "main" not in {name.lower() for name in subs}:
+    if require_main and "main" not in subs:
         if _add_diagnostic(diagnostics, SonCompileError("程序必须定义 `SUB main AS PUBLIC AS VOID`"), max_errors):
-            return diagnostics
+            return None, diagnostics
 
     for sub in program.subs:
-        collect_sub_diagnostics(sub, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs, diagnostics, max_errors)
+        graph = _analyze_sub(sub, checked, diagnostics, max_errors)
+        if graph is not None:
+            checked.scope_graphs[sub.name.lower()] = graph
         if len(diagnostics) >= max_errors:
-            return diagnostics
+            return None, diagnostics
 
     for stmt in program.top_level:
         if not isinstance(stmt, ast.Call | ast.End | ast.NoOp):
             if _add_diagnostic(diagnostics, SonCompileError("顶层只能放声明、SUB、CALL 和 END；可执行逻辑必须放进 SUB", stmt.line_no), max_errors):
-                return diagnostics
+                return None, diagnostics
             continue
         try:
             check_stmt(stmt, symbols, subs, entities, uses, external_modules, set(), c_headers, c_libs, c_funcs)
         except SonCompileError as exc:
             if _add_diagnostic(diagnostics, exc, max_errors):
-                return diagnostics
+                return None, diagnostics
 
-    return diagnostics
+    return (None if diagnostics else checked), diagnostics
 
 
-def collect_sub_diagnostics(
+def _analyze_sub(
     sub: ast.Subroutine,
-    symbols: dict[str, Symbol],
-    subs: dict[str, ast.Subroutine],
-    entities: dict[str, ast.EntityDef],
-    uses: dict[str, str],
-    external_modules: dict[str, ModuleExports],
-    c_headers: dict[str, ast.UseCHeader],
-    c_libs: dict[str, ast.UseLibrary],
-    c_funcs: dict[str, ast.CFunctionDecl],
+    checked: CheckedProgram,
     diagnostics: list[SonCompileError],
     max_errors: int,
-) -> None:
+) -> ScopeGraph | None:
+    uses, subs, symbols, entities = checked.uses, checked.subs, checked.symbols, checked.entities
+    c_headers, c_libs, c_funcs = checked.c_headers, checked.c_libs, checked.c_funcs
+    external_modules = checked.external_modules
     scope = symbols.copy()
     for param in sub.params:
         scope[param.name.lower()] = Symbol(param.name, param.type_spec, True, param.by_ref)
 
+    graph = None
     try:
-        ScopeGraph.for_body(sub.body, protected=sub_has_explicit_resources(sub, symbols, entities, external_modules))
+        graph = ScopeGraph.for_body(sub.body, protected=sub_has_explicit_resources(sub, symbols, entities, external_modules))
     except SonCompileError as exc:
         if _add_diagnostic(diagnostics, exc, max_errors):
             return
@@ -174,19 +175,12 @@ def collect_sub_diagnostics(
             return
 
     for stmt in sub.body:
-        stmt_ok = True
         try:
             check_stmt(stmt, scope, subs, entities, uses, external_modules, labels, c_headers, c_libs, c_funcs)
+            check_return(stmt, sub.return_type, scope, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
         except SonCompileError as exc:
-            stmt_ok = False
             if _add_diagnostic(diagnostics, exc, max_errors):
                 return
-        if stmt_ok:
-            try:
-                check_return(stmt, sub.return_type, scope, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
-            except SonCompileError as exc:
-                if _add_diagnostic(diagnostics, exc, max_errors):
-                    return
 
     # 所有权预检是顺序敏感的状态机，一处出错后面的状态就不可信，所以整个 SUB 只收一条
     try:
@@ -202,6 +196,7 @@ def collect_sub_diagnostics(
     if sub.name.lower() == "main":
         if sub.visibility != "PUBLIC" or sub.return_type.name != "VOID":
             _add_diagnostic(diagnostics, SonCompileError("主入口必须写成 `SUB main AS PUBLIC AS VOID`", sub.line_no), max_errors)
+    return graph
 
 
 def _add_diagnostic(diagnostics: list[SonCompileError], error: SonCompileError, max_errors: int) -> bool:
@@ -260,6 +255,8 @@ def collect_c_funcs(program: ast.Program, c_headers: dict[str, ast.UseCHeader]) 
         # FFI 边界上 PTR TO SUB 就是 C 函数指针；callable 实体是 SA 运行时托管的对象，
         # C 那边既不会 retain / release 它，也不认识它的布局，所以不能过边界。
         for type_spec in [decl.return_type, *(param.type_spec for param in decl.params)]:
+            if type_spec.array_size is not None:
+                raise SonCompileError("DECLARE C 暂不支持定长数组参数或返回值；FFI 请使用指针", decl.line_no)
             if _ffi_rejects_callable(type_spec):
                 raise SonCompileError(
                     "DECLARE C 的参数和返回值不能是 callable 实体（SUB 类型）；C 回调请用函数引用 PTR TO SUB",
@@ -301,7 +298,64 @@ def inject_enum_symbols(symbols: dict[str, Symbol], enum_members: dict[str, int]
         symbols[dotted] = Symbol(dotted, ast.TypeSpec("NUM", "LONG"), False)
 
 
-def collect_entities(program: ast.Program) -> dict[str, ast.EntityDef]:
+def _qualify_module_type(type_spec: ast.TypeSpec, alias: str, public_entities: set[str]) -> ast.TypeSpec:
+    inner = _qualify_module_type(type_spec.inner, alias, public_entities) if type_spec.inner is not None else None
+    params = (
+        tuple(replace(p, type_spec=_qualify_module_type(p.type_spec, alias, public_entities)) for p in type_spec.params)
+        if type_spec.params is not None
+        else None
+    )
+    subtype = type_spec.subtype
+    if type_spec.name == "ENTITY" and subtype and "." not in subtype and subtype.lower() in public_entities:
+        subtype = f"{alias}.{subtype}"
+    return replace(type_spec, subtype=subtype, inner=inner, params=params)
+
+
+def bind_external_modules(external_modules: dict[str, ModuleExports]) -> dict[str, ModuleExports]:
+    """在实例导入边界统一过滤 PRIVATE 成员，并把模块自身的无前缀 ENTITY 引用限定到当前别名下。"""
+    bound: dict[str, ModuleExports] = {}
+    for alias, module in external_modules.items():
+        alias_key = alias.lower()
+        public_entities = {key: entity for key, entity in module.entities.items() if entity.visibility == "PUBLIC"}
+        public_entity_keys = set(public_entities)
+        entities = {
+            key: replace(
+                entity,
+                fields=[replace(f, type_spec=_qualify_module_type(f.type_spec, alias, public_entity_keys)) for f in entity.fields],
+            )
+            for key, entity in public_entities.items()
+        }
+        consts = {
+            key: replace(decl, type_spec=_qualify_module_type(decl.type_spec, alias, public_entity_keys))
+            for key, decl in module.consts.items()
+            if decl.visibility == "PUBLIC"
+        }
+        subs = {
+            key: replace(
+                sub,
+                params=[replace(p, type_spec=_qualify_module_type(p.type_spec, alias, public_entity_keys)) for p in sub.params],
+                return_type=_qualify_module_type(sub.return_type, alias, public_entity_keys),
+            )
+            for key, sub in module.subs.items()
+            if sub.visibility == "PUBLIC"
+        }
+        bound[alias_key] = ModuleExports(
+            module=module.module,
+            header_name=module.header_name,
+            entities=entities,
+            consts=consts,
+            subs=subs,
+        )
+    return bound
+
+
+def collect_entities(
+    program: ast.Program,
+    uses: dict[str, str] | None = None,
+    external_modules: dict[str, ModuleExports] | None = None,
+) -> dict[str, ast.EntityDef]:
+    uses = uses or {}
+    external_modules = external_modules or {}
     entities: dict[str, ast.EntityDef] = {}
     for entity in program.entities:
         key = entity.name.lower()
@@ -313,9 +367,59 @@ def collect_entities(program: ast.Program) -> dict[str, ast.EntityDef]:
             if field_key in field_names:
                 raise SonCompileError(f"ENTITY 字段重复: {field.name}", field.line_no)
             field_names.add(field_key)
-            reject_unsupported_type(field.type_spec, field.line_no, allow_entity=True)
         entities[key] = entity
+    for alias, module in external_modules.items():
+        for key, entity in module.entities.items():
+            if entity.visibility == "PUBLIC":
+                entities[f"{alias.lower()}.{key}"] = entity
+    for entity in program.entities:
+        for field in entity.fields:
+            reject_unsupported_type(
+                field.type_spec, field.line_no, allow_entity=True, entities=entities, uses=uses, external_modules=external_modules
+            )
     return entities
+
+
+def _find_private_entity_ref(type_spec: ast.TypeSpec, entities: dict[str, ast.EntityDef]) -> str | None:
+    if type_spec.name == "ENTITY" and type_spec.subtype and "." not in type_spec.subtype:
+        entity = entities.get(type_spec.subtype.lower())
+        if entity is not None and entity.visibility != "PUBLIC":
+            return entity.name
+    if type_spec.inner is not None:
+        found = _find_private_entity_ref(type_spec.inner, entities)
+        if found is not None:
+            return found
+    for param in type_spec.params or ():
+        found = _find_private_entity_ref(param.type_spec, entities)
+        if found is not None:
+            return found
+    return None
+
+
+def validate_public_api_types(program: ast.Program, entities: dict[str, ast.EntityDef]) -> None:
+    for entity in program.entities:
+        if entity.visibility != "PUBLIC":
+            continue
+        for field in entity.fields:
+            priv = _find_private_entity_ref(field.type_spec, entities)
+            if priv is not None:
+                raise SonCompileError(f"PUBLIC ENTITY {entity.name} 的字段 `{field.name}` 不能公开引用 PRIVATE ENTITY {priv}", field.line_no)
+    for decl in program.declarations:
+        if decl.mutable or decl.visibility != "PUBLIC":
+            continue
+        priv = _find_private_entity_ref(decl.type_spec, entities)
+        if priv is not None:
+            raise SonCompileError(f"PUBLIC CONST {decl.name} 不能公开引用 PRIVATE ENTITY {priv}", decl.line_no)
+    for sub in program.subs:
+        if sub.visibility != "PUBLIC":
+            continue
+        priv_ret = _find_private_entity_ref(sub.return_type, entities)
+        if priv_ret is not None:
+            raise SonCompileError(f"PUBLIC SUB {sub.name} 的返回类型不能公开引用 PRIVATE ENTITY {priv_ret}", sub.line_no)
+        for param in sub.params:
+            priv_param = _find_private_entity_ref(param.type_spec, entities)
+            if priv_param is not None:
+                raise SonCompileError(f"PUBLIC SUB {sub.name} 的参数 `{param.name}` 不能公开引用 PRIVATE ENTITY {priv_param}", param.line_no)
 
 
 def collect_symbols(
@@ -333,15 +437,15 @@ def collect_symbols(
         reject_use_alias_conflict(decl.name, uses, decl.line_no, decl.type_spec)
         reject_unsupported_type(decl.type_spec, decl.line_no, entities=entities, uses=uses, external_modules=external_modules, allow_entity=True)
         reject_callable_name_conflict(decl.name, decl.type_spec, {sub.name.lower() for sub in program.subs}, decl.line_no)
-        symbols[key] = Symbol(decl.name, decl.type_spec, decl.mutable)
+        symbols[key] = Symbol(decl.name, decl.type_spec, decl.mutable, is_global=True)
         if decl.expr is not None and _contains_sub_ref(decl.expr):
             # 全局初值在 SUB 表建立之前检查，这时 @foo() 还解析不到；与其为它单独排一遍顺序，
             # 不如让用户在 main 里赋值——函数引用本来就是零成本的值。
             raise SonCompileError("全局变量的初值不能是函数引用 @name()；请声明后在 SUB 里赋值", decl.line_no)
         if decl.expr is not None:
-            check_expr(decl.expr, symbols, {}, entities, uses, external_modules, {}, {}, c_funcs or {})
+            check_expr(decl.expr, symbols, {}, entities, uses, external_modules, {}, {}, c_funcs or {},
+                       handle_target=decl.type_spec)
             expr_type = type_of(decl.expr, symbols, {}, entities, uses, external_modules, c_funcs)
-            reject_unowned_buffer_calls(decl.expr, uses, allow_root=owned_handle_root_ok(decl.type_spec, expr_type))
             require_store_assignable(decl.type_spec, expr_type, decl.expr, uses)
             traits = resource_traits(decl.type_spec, entities, external_modules)
             if traits.explicit and traits.move_only and not isinstance(decl.expr, ast.CallExpr | ast.NullLiteral):
@@ -351,6 +455,7 @@ def collect_symbols(
 
 def collect_subs(
     program: ast.Program,
+    entities: dict[str, ast.EntityDef],
     uses: dict[str, str],
     external_modules: dict[str, ModuleExports],
 ) -> dict[str, ast.Subroutine]:
@@ -359,10 +464,9 @@ def collect_subs(
         key = sub.name.lower()
         if key in subs:
             raise SonCompileError(f"重复定义 SUB: {sub.name}", sub.line_no)
-        # ENTITY existence is validated during statement/type resolution where the entity table is available.
         if sub.is_async:
             reject_unsupported_async_result(sub.return_type, sub.line_no, "ASYNC SUB 返回类型")
-        reject_unsupported_type(sub.return_type, sub.line_no, allow_void=True, allow_entity=True, uses=uses, external_modules=external_modules)
+        reject_unsupported_type(sub.return_type, sub.line_no, allow_void=True, allow_entity=True, entities=entities, uses=uses, external_modules=external_modules)
         seen_params: set[str] = set()
         for param in sub.params:
             key_param = param.name.lower()
@@ -371,46 +475,19 @@ def collect_subs(
             seen_params.add(key_param)
             if sub.is_async and param.by_ref:
                 raise SonCompileError("ASYNC SUB 不支持 AS REF 参数（协程帧需独占参数所有权）", param.line_no)
+            if param.type_spec.array_size is not None:
+                if not sub.is_async:
+                    raise SonCompileError("普通同步 SUB 暂不支持定长数组参数；异步按值快照请使用 ASYNC SUB", param.line_no)
+                element = replace(param.type_spec, array_size=None)
+                if element.name == "PROMISE":
+                    raise SonCompileError("ASYNC SUB 暂不支持 PROMISE 数组参数", param.line_no)
+                if is_string(element):
+                    raise SonCompileError("ASYNC SUB 暂不支持托管数组按值参数（STRING 数组待后续支持）", param.line_no)
             reject_use_alias_conflict(param.name, uses, param.line_no)
-            reject_unsupported_type(param.type_spec, param.line_no, allow_entity=True, uses=uses, external_modules=external_modules)
+            reject_unsupported_type(param.type_spec, param.line_no, allow_entity=True, entities=entities, uses=uses, external_modules=external_modules)
             reject_callable_name_conflict(param.name, param.type_spec, {other.name.lower() for other in program.subs}, param.line_no)
         subs[key] = sub
     return subs
-
-
-def check_sub(
-    sub: ast.Subroutine,
-    symbols: dict[str, Symbol],
-    subs: dict[str, ast.Subroutine],
-    entities: dict[str, ast.EntityDef],
-    uses: dict[str, str],
-    external_modules: dict[str, ModuleExports],
-    c_headers: dict[str, ast.UseCHeader],
-    c_libs: dict[str, ast.UseLibrary],
-    c_funcs: dict[str, ast.CFunctionDecl],
-) -> ScopeGraph:
-    scope = symbols.copy()
-    for param in sub.params:
-        scope[param.name.lower()] = Symbol(param.name, param.type_spec, True, param.by_ref)
-
-    graph = ScopeGraph.for_body(sub.body, protected=sub_has_explicit_resources(sub, symbols, entities, external_modules))
-    labels = collect_labels(sub.body)
-    reject_end_in_sub(sub.body)
-    check_await_placement(sub.body, sub.is_async)
-    check_callable_flow(sub)
-    for stmt in sub.body:
-        check_stmt(stmt, scope, subs, entities, uses, external_modules, labels, c_headers, c_libs, c_funcs)
-        check_return(stmt, sub.return_type, scope, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
-    # 所有权预检放在逐句检查之后：它假定变量都已声明、类型都能解析，只管 f=/m= 的状态机
-    check_ownership(sub, symbols, subs, entities, external_modules, c_funcs, uses)
-
-    if sub.return_type.name != "VOID" and not has_required_return_path(sub.body):
-        raise SonCompileError("非 VOID SUB 必须保证所有明显路径 RETURN 一个值", sub.line_no)
-
-    if sub.name.lower() == "main":
-        if sub.visibility != "PUBLIC" or sub.return_type.name != "VOID":
-            raise SonCompileError("主入口必须写成 `SUB main AS PUBLIC AS VOID`", sub.line_no)
-    return graph
 
 
 def collect_labels(body: list[ast.Stmt]) -> set[str]:
@@ -552,8 +629,9 @@ def check_return(
     if return_type.name != "VOID" and stmt.expr is None:
         raise SonCompileError("非 VOID SUB 必须 RETURN 一个值", stmt.line_no)
     if stmt.expr is not None:
+        check_expr(stmt.expr, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs,
+                   handle_target=return_type)
         expr_type = type_of(stmt.expr, symbols, subs, entities, uses, external_modules, c_funcs)
-        reject_unowned_buffer_calls(stmt.expr, uses, allow_root=owned_handle_root_ok(return_type, expr_type))
         require_store_assignable(return_type, expr_type, stmt.expr, uses)
 
 
@@ -578,9 +656,9 @@ def check_stmt(
         reject_callable_name_conflict(stmt.name, stmt.type_spec, set(subs), stmt.line_no)
         symbols[key] = Symbol(stmt.name, stmt.type_spec, stmt.mutable)
         if stmt.expr is not None:
-            check_expr(stmt.expr, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
+            check_expr(stmt.expr, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs,
+                       handle_target=stmt.type_spec)
             expr_type = type_of(stmt.expr, symbols, subs, entities, uses, external_modules, c_funcs)
-            reject_unowned_buffer_calls(stmt.expr, uses, allow_root=owned_handle_root_ok(stmt.type_spec, expr_type))
             require_store_assignable(stmt.type_spec, expr_type, stmt.expr, uses)
     elif isinstance(stmt, ast.Assign):
         if isinstance(stmt.target, ast.VarRef):
@@ -606,7 +684,8 @@ def check_stmt(
                 external_modules, c_headers, c_libs, c_funcs, borrow_target=target_type,
             )
             return
-        check_expr(stmt.expr, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
+        check_expr(stmt.expr, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs,
+                   handle_target=target_type if stmt.mode == "copy" else None)
         if stmt.mode != "copy" and (is_sub_ptr(target_type) or isinstance(stmt.expr, ast.SubRef)):
             # 函数引用是只读的值：借用和复制没有区别，所以 f= 退化成普通赋值检查；
             # 它不拥有函数代码，没有可以转交的东西，m= 无从谈起。
@@ -617,12 +696,10 @@ def check_stmt(
             # 这里只保留上面那几条对所有赋值都成立的检查（CONST、变量存在性）。
             return
         expr_type = type_of(stmt.expr, symbols, subs, entities, uses, external_modules, c_funcs)
-        reject_unowned_buffer_calls(stmt.expr, uses, allow_root=owned_handle_root_ok(target_type, expr_type))
         require_store_assignable(target_type, expr_type, stmt.expr, uses)
     elif isinstance(stmt, ast.Print):
         if stmt.expr is not None:
             check_expr(stmt.expr, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
-            reject_unowned_buffer_calls(stmt.expr, uses)
             reject_printing_callable(type_of(stmt.expr, symbols, subs, entities, uses, external_modules, c_funcs), stmt.line_no)
     elif isinstance(stmt, ast.Input):
         symbol = require_symbol(stmt.target, symbols, stmt.line_no)
@@ -630,6 +707,8 @@ def check_stmt(
             raise SonCompileError(f"IO.INPUT 目标必须是 VAR: {stmt.target}", stmt.line_no)
         if not is_io_input_allowed(stmt, uses):
             raise SonCompileError("IO.INPUT 必须通过 `USE SYS.IO AS <别名>` 注册的别名调用", stmt.line_no)
+        if symbol.type_spec.array_size is not None or not (is_string(symbol.type_spec) or is_numeric(symbol.type_spec)):
+            raise SonCompileError("IO.INPUT 的目标必须是 STRING 或 NUM 标量", stmt.line_no)
         check_expr(stmt.prompt, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
         if not is_string(type_of(stmt.prompt, symbols, subs, entities, uses, external_modules, c_funcs)):
             raise SonCompileError("IO.INPUT 的提示文本必须是 STRING", stmt.line_no)
@@ -727,8 +806,6 @@ def check_stmt(
     elif isinstance(stmt, ast.Gosub):
         if labels and stmt.label.lower() not in labels:
             raise SonCompileError(f"未知标签: {stmt.label}", stmt.line_no)
-    elif isinstance(stmt, ast.Return) and stmt.expr is not None:
-        check_expr(stmt.expr, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
     elif isinstance(stmt, ast.AwaitStmt):
         check_expr(stmt.expr, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
     elif isinstance(stmt, ast.NewSub):
@@ -846,6 +923,8 @@ def check_expr(
     c_headers: dict[str, ast.UseCHeader],
     c_libs: dict[str, ast.UseLibrary],
     c_funcs: dict[str, ast.CFunctionDecl],
+    *,
+    handle_target: ast.TypeSpec | None = None,
 ) -> None:
     if isinstance(expr, ast.VarRef):
         if resolve_builtin_const(expr.name, uses) is not None:
@@ -857,7 +936,7 @@ def check_expr(
         check_expr(expr.expr, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
         operand = type_of(expr.expr, symbols, subs, entities, uses, external_modules, c_funcs)
         if expr.op == "BNOT":
-            if not is_numeric(operand) and not is_bool(operand):
+            if operand not in (LONG, BOOL):
                 raise SonCompileError("BNOT 只能用于整数", expr.line_no)
         elif expr.op in {"-", "+"}:
             # 以前这里对 - / + 完全不看类型，`-"abc"` 会原样译成 C 的 -(char*)，
@@ -957,14 +1036,24 @@ def check_expr(
         map_fn = resolve_map_function(expr.name, uses)
         container_fn = resolve_managed_container_function(expr, uses, symbols, entities)
         gui_fn = resolve_gui_function(expr.name, uses)
+        draw_fn = resolve_draw_function(expr.name, uses)
+        if is_math_function(expr.name, "SQRT", uses):
+            if len(expr.args) != 1:
+                raise SonCompileError("SQRT() 需要 1 个参数", expr.line_no)
+            arg = expr.args[0]
+            check_expr(arg, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
+            arg_type = type_of(arg, symbols, subs, entities, uses, external_modules, c_funcs)
+            if not is_numeric(arg_type) or arg_type.array_size is not None:
+                raise SonCompileError("SQRT() 参数必须是 NUM 标量", arg.line_no)
+            return
         if is_math_function(expr.name, "POW", uses):
             if len(expr.args) != 2:
                 raise SonCompileError("POW() 需要 2 个参数", expr.line_no)
             for arg in expr.args:
                 check_expr(arg, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
                 arg_type = type_of(arg, symbols, subs, entities, uses, external_modules, c_funcs)
-                if not is_numeric(arg_type) and not is_symbol(arg_type):
-                    raise SonCompileError("POW() 参数必须是数值或 SYMBOL", arg.line_no)
+                if arg_type.array_size is not None or not (is_numeric(arg_type) or is_symbol(arg_type)):
+                    raise SonCompileError("POW() 参数必须是数值或 SYMBOL 标量", arg.line_no)
             return
         elif expr.name.upper() in {"DERIV", "SIMPLIFY", "SUBST", "EVAL"}:
             check_symbol_algebra_call(expr, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
@@ -976,22 +1065,28 @@ def check_expr(
             for arg, param_type in zip(expr.args, params):
                 check_expr(arg, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
                 arg_type = type_of(arg, symbols, subs, entities, uses, external_modules, c_funcs)
-                reject_unowned_buffer_calls(arg, uses)
                 require_assignable(param_type, arg_type, arg.line_no)
             return
         elif container_fn is not None:
             check_managed_container_call(expr, container_fn,
                                          symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
             return
-        elif net_fn is not None or file_fn is not None or desktop_fn is not None or binary_fn is not None or list_fn is not None or map_fn is not None or gui_fn is not None:
-            params, _ret = net_fn or file_fn or desktop_fn or binary_fn or list_fn or map_fn or gui_fn
+        elif builtin := net_fn or file_fn or desktop_fn or binary_fn or list_fn or map_fn or gui_fn or draw_fn:
+            params, ret = builtin
             if len(expr.args) != len(params):
                 raise SonCompileError(f"{expr.name} 需要 {len(params)} 个参数，实际给了 {len(expr.args)} 个", expr.line_no)
+            effect = builtin_effect(expr.name, uses)
+            if is_handle(ret) and (
+                (effect is not None and effect.fresh_handle is not None) or list_fn is not None or map_fn is not None
+            ):
+                if handle_target is None or not same_handle_kind(replace(handle_target, managed=False), ret):
+                    raise SonCompileError(
+                        f"{expr.name} 返回的新句柄必须先赋给 {describe_type(ret)} 变量，或从对应类型的 SUB 直接 RETURN",
+                        expr.line_no,
+                    )
             for index, (arg, param_type) in enumerate(zip(expr.args, params)):
                 check_expr(arg, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
                 arg_type = type_of(arg, symbols, subs, entities, uses, external_modules, c_funcs)
-                reject_unowned_buffer_calls(arg, uses)
-                effect = builtin_effect(expr.name, uses)
                 if is_managed_resource(arg_type) and effect is not None and index < len(effect.arguments) and same_handle_kind(param_type, replace(arg_type, managed=False)):
                     if not isinstance(arg, ast.VarRef):
                         raise SonCompileError("托管资源操作需要变量或字段；请先接管返回值", arg.line_no)
@@ -1175,6 +1270,8 @@ def require_assignable(target: ast.TypeSpec, source: ast.TypeSpec, line_no: int)
         return
     if is_numeric(target) and is_bool(source):
         return
+    if is_error(target) and is_error(source):
+        return
     if target.name == "ENTITY" and source.name == "ENTITY" and (target.subtype or "").lower() == (source.subtype or "").lower():
         return
     if same_handle_kind(target, source):
@@ -1221,10 +1318,16 @@ def check_managed_container_call(
     if container_member(expr) == "BORROW":
         check_container_borrow(expr, ret, borrow_target, entities, external_modules)
     reject_copying_an_exclusive_element(expr, params[0], expr.line_no)
-    for arg, param_type in zip(expr.args, params):
+    effect = builtin_effect(expr.name, uses)
+    for index, (arg, param_type) in enumerate(zip(expr.args, params)):
         check_expr(arg, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
         arg_type = type_of(arg, symbols, subs, entities, uses, external_modules, c_funcs)
-        reject_unowned_buffer_calls(arg, uses)
+        if effect is not None and effect.argument(index) is ArgumentEffect.MOVE and is_managed_type(param_type, entities, external_modules):
+            if not isinstance(arg, ast.VarRef) or not same_type_spec(param_type, arg_type):
+                raise SonCompileError(f"{expr.name} 需要同类型的资源变量或字段作为移动源", arg.line_no)
+            source = symbols[arg.name.split(".", 1)[0].lower()]
+            if source.is_global:
+                raise SonCompileError(f"{expr.name} 不能从全局变量移走资源: {arg.name}", arg.line_no)
         require_assignable(param_type, arg_type, arg.line_no)
 
 
@@ -1334,7 +1437,6 @@ def check_call_args(
     for arg, param in zip(args, sub.params):
         check_expr(arg, symbols, subs, entities, uses, external_modules, c_headers, c_libs, c_funcs)
         arg_type = type_of(arg, symbols, subs, entities, uses, external_modules, c_funcs)
-        reject_unowned_buffer_calls(arg, uses)
         traits = resource_traits(arg_type, entities, external_modules)
         if traits.explicit and isinstance(sub, ast.CFunctionDecl):
             raise SonCompileError("托管资源不能传入 C FFI；请保持裸 HANDLE 边界", arg.line_no)
@@ -1355,59 +1457,14 @@ def check_call_args(
                     arg.line_no,
                 )
             continue
+        if param.type_spec.array_size is not None:
+            if not isinstance(arg, ast.VarRef) or not same_type_spec(param.type_spec, arg_type):
+                raise SonCompileError(
+                    f"数组参数 {param.name} 需要 {describe_type(param.type_spec)} 数组变量，实际传入 {describe_type(arg_type)}",
+                    arg.line_no,
+                )
+            continue
         require_assignable(param.type_spec, arg_type, arg.line_no)
-
-
-def is_buffer_handle(type_spec: ast.TypeSpec) -> bool:
-    return is_handle(type_spec) and (type_spec.subtype or "").upper() == "BUFFER"
-
-
-def is_list_handle(type_spec: ast.TypeSpec) -> bool:
-    return is_handle(type_spec) and (type_spec.subtype or "").upper() in {"LIST", "STR_LIST", "MAP", "STR_MAP"}
-
-
-def owned_handle_root_ok(target: ast.TypeSpec, source: ast.TypeSpec) -> bool:
-    """BUFFER/LIST 这类必须显式 CLOSE 的句柄，其返回值只允许直接赋给同 kind 变量。"""
-    if is_buffer_handle(target) and is_buffer_handle(source):
-        return True
-    return is_list_handle(target) and same_handle_kind(target, source)
-
-
-def reject_unowned_buffer_calls(expr: ast.Expr, uses: dict[str, str], allow_root: bool = False) -> None:
-    if isinstance(expr, ast.CallExpr):
-        if not allow_root and buffer_producing_call(expr, uses):
-            raise SonCompileError("BUFFER 返回值必须先赋给 HANDLE AS BUFFER 变量并在使用后显式 CLOSE", expr.line_no)
-        if not allow_root and list_producing_call(expr, uses):
-            raise SonCompileError("LIST/MAP 返回值必须先赋给对应 kind 的 HANDLE 变量并在使用后显式 CLOSE", expr.line_no)
-        for arg in expr.args:
-            reject_unowned_buffer_calls(arg, uses)
-        return
-    if isinstance(expr, ast.FString):
-        for part in expr.parts:
-            if isinstance(part, ast.Expr):
-                reject_unowned_buffer_calls(part, uses)
-        return
-    if isinstance(expr, ast.Binary):
-        reject_unowned_buffer_calls(expr.left, uses)
-        reject_unowned_buffer_calls(expr.right, uses)
-        return
-    if isinstance(expr, ast.Unary | ast.Deref | ast.AddressOf | ast.Cast):
-        reject_unowned_buffer_calls(expr.expr, uses)
-        return
-    if isinstance(expr, ast.Index):
-        reject_unowned_buffer_calls(expr.base, uses)
-        reject_unowned_buffer_calls(expr.index, uses)
-
-
-def buffer_producing_call(expr: ast.CallExpr, uses: dict[str, str]) -> bool:
-    binary_fn = resolve_binary_function(expr.name, uses)
-    net_fn = resolve_net_function(expr.name, uses)
-    return bool((binary_fn and is_buffer_handle(binary_fn[1])) or (net_fn and is_buffer_handle(net_fn[1])))
-
-
-def list_producing_call(expr: ast.CallExpr, uses: dict[str, str]) -> bool:
-    fn = resolve_list_function(expr.name, uses) or resolve_map_function(expr.name, uses)
-    return bool(fn and is_list_handle(fn[1]))
 
 
 def reject_unsupported_async_result(type_spec: ast.TypeSpec, line_no: int, context: str) -> None:
@@ -1462,6 +1519,8 @@ def reject_unsupported_type(
         return
     if type_spec.name == "SUB":
         for param in type_spec.params or ():
+            if param.type_spec.array_size is not None:
+                raise SonCompileError("SUB 签名暂不支持定长数组参数", line_no)
             reject_unsupported_type(param.type_spec, line_no, allow_entity=allow_entity, entities=entities, uses=uses, external_modules=external_modules)
         if type_spec.inner is not None and is_promise(type_spec.inner):
             raise SonCompileError("SUB 签名的返回类型不能是 PROMISE（ASYNC SUB 不能取函数引用）", line_no)
@@ -1502,9 +1561,13 @@ def validate_binary(
     left = type_of(expr.left, symbols, subs, entities, uses, external_modules, c_funcs)
     right = type_of(expr.right, symbols, subs, entities, uses, external_modules, c_funcs)
     if expr.op in {"BAND", "BOR", "BXOR", "SHL", "SHR"}:
-        if (is_numeric(left) or is_bool(left)) and (is_numeric(right) or is_bool(right)):
+        if left in (LONG, BOOL) and right in (LONG, BOOL):
             return
         raise SonCompileError("位运算只能用于整数", expr.line_no)
+    if expr.op == "%":
+        if left == LONG and right == LONG:
+            return
+        raise SonCompileError("取模只能用于整数", expr.line_no)
     if is_callable_value(left) or is_callable_value(right):
         # 函数引用只能判等（包括和 NULL 比）；callable 实体是托管对象，比地址没有意义
         if expr.op in {"=", "==", "!=", "<>"} and (is_sub_ptr(left) or is_null(left)) and (is_sub_ptr(right) or is_null(right)):
@@ -1516,7 +1579,7 @@ def validate_binary(
         if expr.op in {"+", "-"} and ((is_ptr(left) and is_numeric(right)) or (is_numeric(left) and is_ptr(right))):
             return
         raise SonCompileError("当前版本只支持数值/指针之间做算术运算", expr.line_no)
-    if expr.op in {"%", "<", "<=", ">", ">=", "AND", "OR"}:
+    if expr.op in {"<", "<=", ">", ">=", "AND", "OR"}:
         if is_numeric(left) and is_numeric(right):
             return
         # 逻辑运算允许 BOOL 操作数（含 BOOL 与数值混用）
@@ -1532,10 +1595,10 @@ def validate_binary(
         # BOOL 之间、BOOL 与数值之间可比较
         if (is_bool(left) or is_numeric(left)) and (is_bool(right) or is_numeric(right)):
             return
-        # 指针/CPTR/HANDLE 与 NULL 比较
-        if (is_ptr(left) or is_cptr(left) or is_handle(left)) and is_null(right):
+        # 指针、句柄和托管容器都可与 NULL 比较。
+        if is_null(right) and (is_ptr(left) or is_cptr(left) or is_handle(left) or is_managed_container(left)):
             return
-        if is_null(left) and (is_ptr(right) or is_cptr(right) or is_handle(right)):
+        if is_null(left) and (is_ptr(right) or is_cptr(right) or is_handle(right) or is_managed_container(right)):
             return
         raise SonCompileError("等值比较两侧类型不兼容", expr.line_no)
 
@@ -1576,7 +1639,7 @@ def resolve_external_const(
     if module is None:
         return None
     const = module.consts.get(member.lower())
-    return const if const is not None else None
+    return const if const is not None and const.visibility == "PUBLIC" else None
 
 
 def resolve_c_func(name: str, c_funcs: dict[str, ast.CFunctionDecl]) -> ast.CFunctionDecl | None:
@@ -1597,4 +1660,5 @@ def external_entity_exists(
         return False
     alias, member = split
     module = external_modules.get(alias)
-    return bool(module and member.lower() in module.entities)
+    entity = module.entities.get(member.lower()) if module is not None else None
+    return bool(entity is not None and entity.visibility == "PUBLIC")

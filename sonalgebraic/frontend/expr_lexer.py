@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 
 from ..core.errors import SonCompileError
 
@@ -14,6 +15,8 @@ class Token:
 
 _TWO_CHAR_OPS = {"<=", ">=", "<>", "!=", "==", "**"}
 _ONE_CHAR_OPS = set("+-*/%(),=<>^@[]")
+_NUMBER_RE = re.compile(r"(?:0[xX][0-9a-fA-F]+|[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?)")
+_MAX_LONG_BITS = "18446744073709551615"
 
 # `{`/`}` 映射到自身，让 F-string 的 `\{` 和普通字符串保持同一张表
 _ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'", "{": "{", "}": "}"}
@@ -48,20 +51,31 @@ def tokenize_expr(text: str, line_no: int) -> list[Token]:
                 i += 2
                 while i < len(text) and (text[i] in "0123456789abcdefABCDEF_"):
                     i += 1
-                tokens.append(Token("NUMBER", text[start:i], start))
-                continue
-            # 十进制整数/小数部分，允许下划线分隔
-            i += 1
-            while i < len(text) and (text[i].isdigit() or text[i] in "._"):
+            else:
+                # 十进制整数/小数部分，允许下划线分隔
                 i += 1
-            # 科学计数法：e/E 后可带符号
-            if i < len(text) and text[i] in {"e", "E"}:
-                i += 1
-                if i < len(text) and text[i] in {"+", "-"}:
+                while i < len(text) and (text[i].isdigit() or text[i] in "._"):
                     i += 1
-                while i < len(text) and (text[i].isdigit() or text[i] == "_"):
+                if i < len(text) and text[i] in {"e", "E"}:
                     i += 1
-            tokens.append(Token("NUMBER", text[start:i], start))
+                    if i < len(text) and text[i] in {"+", "-"}:
+                        i += 1
+                    while i < len(text) and (text[i].isdigit() or text[i] == "_"):
+                        i += 1
+            value = text[start:i]
+            raw = value.replace("_", "")
+            if not _NUMBER_RE.fullmatch(raw):
+                raise SonCompileError(f"无效数值字面量: {value}", line_no)
+            if raw.lower().startswith("0x"):
+                fits_long = len(raw[2:].lstrip("0")) <= 16
+            elif raw.isdecimal():
+                digits = raw.lstrip("0")
+                fits_long = (len(digits), digits) <= (len(_MAX_LONG_BITS), _MAX_LONG_BITS)
+            else:
+                fits_long = True
+            if not fits_long:
+                raise SonCompileError(f"整数字面量超出 64 位范围: {value}", line_no)
+            tokens.append(Token("NUMBER", value, start))
             continue
 
         if ch.isalpha() or ch == "_":

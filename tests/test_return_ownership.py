@@ -73,7 +73,7 @@ def test_c_return_of_unowned_string_copies() -> None:
     assert "sa_strdup(sa_g);" in c_text
     assert "sa_strdup((*sa_r));" in c_text
     assert "sa_strdup(sa_v);\n    free(sa_s);" in c_text
-    assert "sa_strdup(sa_arr[0]);" in c_text
+    assert "sa_strdup(sa_arr[0LL]);" in c_text
     assert "    sa_g = NULL;" not in c_text and "    sa_v = NULL;" not in c_text
 
 
