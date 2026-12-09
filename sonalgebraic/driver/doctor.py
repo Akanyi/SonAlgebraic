@@ -25,7 +25,14 @@ from .draw import draw_build_args
 from .project import discover_project_config, resolve_project_spkgs
 
 
-_NATIVE_PROBE = "define i32 @main() { ret i32 0 }\n"
+_NATIVE_PROBE = """\
+declare i32 @sa_doctor_probe()
+
+define i32 @main() {
+  %status = call i32 @sa_doctor_probe()
+  ret i32 %status
+}
+"""
 _DRAW_PROBE = """\
 #include <SDL3/SDL.h>
 #if !SDL_VERSION_ATLEAST(3, 4, 0)
@@ -33,7 +40,8 @@ _DRAW_PROBE = """\
 #endif
 int main(void) { return SDL_LoadSurface("probe.png") == 0; }
 """
-_PROBE_TIMEOUT = 30  # seconds per compiler invocation
+# The first Zig link may also build the target's C runtime and import libraries.
+_PROBE_TIMEOUT = 120
 
 
 def doctor_report(target: str | None = None, backend: str | None = None) -> str:
@@ -172,7 +180,7 @@ def _probe_link(root: Path, compiler: str, target: str | None, backend: str, sou
     output = root / "probe.exe"
     try:
         if backend == "native":
-            # LLVM IR supplies main, with the C probe linked alongside it like the shared runtime.
+            # Keep the C probe reachable from IR so dead stripping cannot hide missing symbols.
             ir_file = root / "probe.ll"
             ir_file.write_text(_NATIVE_PROBE, encoding="utf-8")
             c_file.write_text("#define main sa_doctor_probe\n" + source, encoding="utf-8")
@@ -183,7 +191,7 @@ def _probe_link(root: Path, compiler: str, target: str | None, backend: str, sou
             run_c_compiler(compiler, [c_file], output, target=target, link_libs=libs,
                            extra_args=args, timeout=_PROBE_TIMEOUT, cwd=root)
     except subprocess.TimeoutExpired:
-        return f"编译器 {compiler} 在 {_PROBE_TIMEOUT} 秒内未完成探测"
+        return f"编译器 {compiler} 在 {_PROBE_TIMEOUT} 秒内未完成探测；首次构建可能仍在初始化目标工具链。"
     except (SonCompileError, OSError) as exc:
         return str(exc)
     return None
