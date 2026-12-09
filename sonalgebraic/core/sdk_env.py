@@ -94,26 +94,18 @@ def toolchain_install_hint() -> str:
 
 
 def toolchain_report() -> str:
-    """`sonc doctor` 的正文：装完之后到底能不能编，一眼看完。"""
+    """列出 SADK 安装布局和 PATH 中的工具。"""
     home = sdk_home()
     lines = [f"SADK 安装目录: {home}" if home else "SADK 安装目录: 未使用安装包（源码或 pip 运行）"]
+    override = os.environ.get("SADK_HOME")
+    if override and home is None:
+        lines.append(f"SADK_HOME 配置错误：目录不存在或不可用：{override}")
 
     bundled = bundled_toolchain_dirs()
     lines.append("自带工具链目录: " + (", ".join(str(d) for d in bundled) if bundled else "无"))
 
     lines.append("")
     lines.append("C 工具链探测:")
-    found_any = False
     for name in ("zig", "gcc", "clang", "tcc", "cl"):
-        path = shutil.which(name)
-        if path:
-            found_any = True
-        lines.append(f"  {name:<6} {path or '未找到'}")
-
-    lines.append("")
-    if found_any:
-        lines.append("状态: 就绪，sonc build / run 可用。")
-    else:
-        lines.append("状态: 缺少 C 编译器，sonc check / c / fmt 可用，但 build / run 会失败。")
-        lines.append(toolchain_install_hint())
+        lines.append(f"  {name:<6} {shutil.which(name) or '未找到'}")
     return "\n".join(lines)

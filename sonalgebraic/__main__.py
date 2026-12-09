@@ -26,7 +26,8 @@ from .driver.project import (
 )
 from .analysis.diagnostics import diagnostics_to_json, render_diagnostics
 from .core.errors import SonCompileError
-from .core.sdk_env import activate_bundled_toolchain, toolchain_report
+from .core.sdk_env import activate_bundled_toolchain
+from .driver.doctor import doctor_report
 from .driver.formatter import renumber_file
 from .packaging.spkg import pack_spkg
 from .packaging.toolchain import normalize_target
@@ -200,7 +201,9 @@ def main(argv: list[str] | None = None) -> int:
     slib_cmd.add_argument("--dynamic", action="store_true", help="附带目标平台的动态库（DLL/SO/dylib）")
     slib_cmd.add_argument("--target", help=target_help)
 
-    sub.add_parser("doctor", help="检查 SADK 安装和 C 工具链是否就绪")
+    doctor_cmd = sub.add_parser("doctor", help="检查工具链、标准库开发依赖和项目配置")
+    doctor_cmd.add_argument("--target", help=target_help)
+    doctor_cmd.add_argument("--backend", choices=("c", "native"), help=backend_help)
 
     args = parser.parse_args(raw_args)
 
@@ -210,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
             print(project_dir)
             return 0
         if args.command == "doctor":
-            print(toolchain_report())
+            print(doctor_report(target=args.target, backend=args.backend))
             return 0
         if args.command == "c":
             source, ctx = _prepare_compile(args.source, target=args.target, pkgs=args.pkg)

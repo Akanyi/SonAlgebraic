@@ -45,14 +45,14 @@ def test_cli_surface_checks_install_path_case_insensitively(monkeypatch: pytest.
         output = {
             "--version": f"sonc {__version__}",
             "--help": "check build run pack slib doctor",
-            "doctor": f"SADK 安装目录: {str(reported).swapcase()}",
+            "doctor": f"SADK 安装目录: {str(reported).swapcase()}\n状态: 就绪\nSYS.NET:\nSYS.GUI:\nSYS.DRAW:",
             "definitely-not-a-command": "未知子命令",
         }[command[1]]
         return subprocess.CompletedProcess(command, int(command[1] == "definitely-not-a-command"), output, "")
 
     monkeypatch.setattr(smoke, "run", fake_run)
     report = smoke.Report()
-    smoke.check_cli_surface(report, app / "bin" / "sonc.exe", app)
+    assert smoke.check_cli_surface(report, app / "bin" / "sonc.exe", app) == (not wrong_path)
 
     assert not report.skipped
     assert len(report.passed) == (3 if wrong_path else 4)

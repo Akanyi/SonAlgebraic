@@ -11,7 +11,7 @@ Python 的 `sonc.exe`，配上文档、示例、VSCode 扩展，以及 C 工具�
 | `SADK-Setup-<版本>-with-zig.exe` | 约 72 MB | x64 的已在包内，装完即可 `sonc build`；ARM64 仍回退到在线下载 |
 
 离线版只内置 x64：为一个小众架构给每一份包再塞 90 MB 不值得。两种包装完的
-`toolchain/` 布局完全一样，`sonc doctor` 看不出区别。
+`toolchain/` 布局相同。`sonc doctor` 会检查实际选中的工具链，并按模块报告系统开发库和可选依赖。
 
 两个安装包均带 [交互画布示例](../examples/platform/draw_canvas.sa)。要编译绘制程序，另行配置 [SDL3 开发包](../docs/08-stdlib.md#sysdraw-桌面-2d-绘制)和 `SADK_SDL3_ROOT`。
 

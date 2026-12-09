@@ -254,10 +254,13 @@ python -m sonalgebraic build app.sa -o build/app_linux --target x86_64-linux-gnu
 ### 检查工具链
 
 ```powershell
-sonc doctor
+python -m sonalgebraic doctor
+sonc doctor --backend native
 ```
 
-`doctor` 打印 SADK 安装目录、自带工具链目录，以及 `zig` / `gcc` / `clang` / `tcc` / `cl` 各自解析到哪个路径。一个都没有时会说明 `check` / `c` / `fmt` 仍可用、`build` / `run` 会失败，并按当前是安装包还是源码运行给出对应的补救方式。
+`doctor` 显示 SADK 安装和编译器路径，并用当前目标和后端编译、链接小型探针。它分别检查 `SYS.NET` 和 TLS、`SYS.DESKTOP`、`SYS.GUI`、`SYS.DRAW`，报告缺少的开发文件、库或配置项。检查不启动 GUI、不联网，也不运行生成的程序。缺少 SDL3 或 GTK3 时，基础工具链仍可报告就绪。
+
+可用 `--target` 和 `--backend` 覆盖项目设置。若找到 `sonalgebraic.toml`，也会报告无效的配置、找不到的入口和本地包依赖问题。`doctor` 是诊断命令，成功生成报告时返回 `0`，各项是否就绪请看报告正文。
 
 ## 诊断系统
 

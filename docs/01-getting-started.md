@@ -26,7 +26,7 @@ SonAlgebraic 是一门带行号的 BASIC 方言，编译到 C11 再交给本机 
 - **Windows**：可以使用 [SADK 安装包](../README.md#安装-sadk)，安装后直接使用 `sonc`。
 - **Windows / Linux / macOS 从源码安装**：准备 Python 3.10 或更新版本，在仓库根目录运行 `python -m pip install .`。运行编译器可用 `sonc` 或 `python -m sonalgebraic`；如果系统的 Python 3 命令是 `python3`，将示例里的 `python` 换成 `python3`。
 
-`build` 和 `run` 需要本机工具链：默认 C 后端可以使用 Zig 或平台上的 C 编译器，实验性的 native 后端需要 Clang 或 Zig。`sonc doctor` 显示找到的工具链，`sonc --version` 显示编译器版本。
+`build` 和 `run` 需要本机工具链：默认 C 后端可以使用 Zig 或平台上的 C 编译器，实验性的 native 后端需要 Clang 或 Zig。`sonc doctor` 检查实际编译、链接以及各标准库的开发依赖，`sonc --version` 显示编译器版本。
 
 ## 第一个程序
 
@@ -203,7 +203,7 @@ $env:SADK_SDL3_ROOT = 'C:\SDKs\SDL3-3.4.0'
 python -m sonalgebraic run examples/platform/draw_canvas.sa
 ```
 
-Linux / macOS 上配置好开发包后直接运行最后一条命令。更多说明见 [SYS.DRAW](./08-stdlib.md#sysdraw-桌面-2d-绘制)。
+Linux / macOS 上配置好开发包后直接运行最后一条命令。若构建失败，运行 `sonc doctor` 查看 `SYS.DRAW` 一项；交叉编译时加上与构建相同的 `--target` 和 `--backend`。更多说明见 [SYS.DRAW](./08-stdlib.md#sysdraw-桌面-2d-绘制)。
 
 ## 下一步
 

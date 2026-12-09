@@ -721,4 +721,6 @@ runtime 会让已关闭句柄的旧副本失效，并在进程退出时兜底清
 
 POSIX 上编译 TLS 需要 OpenSSL 开发文件和 `libssl` / `libcrypto`；Windows 用系统 Schannel，不需要外部 TLS SDK。
 
-`SYS.GUI` 在 Linux/macOS 上依赖 GTK3 开发文件（`pkg-config` 能查到 `gtk+-3.0`，如 Debian/Ubuntu 的 `libgtk-3-dev`）。装了就在编译期自动启用；没装则编译仍然成功，但所有 GUI 函数运行时返回失败并提供 `LAST_ERROR()`——和 POSIX TLS 需要 OpenSSL 的策略一致。交叉编译时不启用 GTK 后端。
+`SYS.GUI` 在 Linux/macOS 上依赖 GTK3 开发文件（`pkg-config` 能查到 `gtk+-3.0`，如 Debian/Ubuntu 的 `libgtk-3-dev`）。本机构建会自动探测并启用 GTK3；找不到 GTK3 或交叉编译时，构建仍能完成，但 GUI 操作会返回失败并提供 `LAST_ERROR()`。
+
+运行 `sonc doctor` 可分别查看网络、TLS、桌面控件和绘制依赖的编译、链接结果。缺少 OpenSSL 开发文件只影响使用 POSIX TLS 运行时的程序；缺少 SDL3 只影响使用绘制运行时的程序。

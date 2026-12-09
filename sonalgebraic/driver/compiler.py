@@ -35,6 +35,7 @@ from ..packaging.spkg import (
 )
 from ..packaging.toolchain import host_target, normalize_target
 from .draw import draw_build_args, draw_build_output, draw_module_dlls
+from .pkg_config import pkg_config_flags
 from .project import ProjectConfig, discover_project_config, resolve_project_spkgs
 
 
@@ -483,18 +484,20 @@ def gui_backend_args(features: set[str] | None, target: str | None = None) -> li
     gtk+-3.0）时注入 -DSA_ENABLE_GUI_GTK 和编译/链接 flags，让 runtime 编出真窗口；
     否则静默跳过，落回"返回失败 + LAST_ERROR"分支。交叉编译时宿主 pkg-config
     的 flags 对目标平台无意义，同样跳过。"""
-    if not features or "gui" not in features or sys.platform == "win32":
-        return []
-    if normalize_target(target) != host_target():
+    if not features or "gui" not in features or not gui_backend_supports_target(target):
         return []
     try:
-        cflags = subprocess.run(["pkg-config", "--cflags", "gtk+-3.0"], text=True, capture_output=True)
-        libs = subprocess.run(["pkg-config", "--libs", "gtk+-3.0"], text=True, capture_output=True)
-    except OSError:
+        return gtk_build_args()
+    except SonCompileError:
         return []
-    if cflags.returncode != 0 or libs.returncode != 0:
-        return []
-    return ["-DSA_ENABLE_GUI_GTK", *cflags.stdout.split(), *libs.stdout.split()]
+
+
+def gtk_build_args() -> list[str]:
+    return ["-DSA_ENABLE_GUI_GTK", *pkg_config_flags("gtk+-3.0")]
+
+
+def gui_backend_supports_target(target: str | None) -> bool:
+    return sys.platform != "win32" and normalize_target(target) == host_target()
 
 
 def builtin_link_libs(uses: dict[str, str], target: str | None = None, features: set[str] | None = None) -> list[str]:
@@ -595,6 +598,8 @@ def run_native_compiler(
     *,
     runtime_features: set[str] | None = None,
     runtime_dlls: list[Path] | None = None,
+    timeout: float | None = None,
+    cwd: Path | None = None,
 ) -> None:
     exe_path.parent.mkdir(parents=True, exist_ok=True)
     sources = [str(ir_path), *(str(p) for p in extra_sources or [])]
@@ -622,7 +627,7 @@ def run_native_compiler(
     with draw_build_output(exe_path, draw_dll) as link_path:
         command = [*driver, *sources, *lib_args, "-O2", "-D_CRT_SECURE_NO_WARNINGS", *gc_compile,
                    *rpath_args, *link_lib_args, *gc_link, *passthrough, "-o", str(link_path), *math_lib]
-        proc = subprocess.run(command, text=True, capture_output=True)
+        proc = subprocess.run(command, text=True, capture_output=True, errors="replace", timeout=timeout, cwd=cwd)
         if proc.returncode != 0:
             output = (proc.stdout + proc.stderr).strip()
             output = _with_tls_dependency_hint(output, link_libs or [], target)
@@ -644,6 +649,8 @@ def run_c_compiler(
     source_dirs: list[Path] | None = None,
     runtime_features: set[str] | None = None,
     runtime_dlls: list[Path] | None = None,
+    timeout: float | None = None,
+    cwd: Path | None = None,
 ) -> None:
     exe_path.parent.mkdir(parents=True, exist_ok=True)
     c_args = [str(path) for path in c_paths]
@@ -669,14 +676,14 @@ def run_c_compiler(
             cl_include = [f"/I{directory}" for directory in include_dirs]
             # /OPT:REF 是链接器选项，必须排在 /link 之后并收尾
             command = [compiler, "/nologo", *gc_compile, *cl_include, *c_args, *lib_args, *link_lib_args,
-                       *draw_args, f"/Fe:{link_path}", *gc_link]
+                       *passthrough, f"/Fe:{link_path}", *gc_link]
         else:
             # Windows 的 CRT 已有数学函数，MSVC ABI 没有 m.lib。
             math_lib = [] if "windows" in normalize_target(target) else ["-lm"]
             command = [compiler, *c_args, *lib_args, "-O2", "-std=c11", *gc_compile, *include_args,
                        *rpath_args, *link_lib_args, *gc_link, *passthrough, "-o", str(link_path), *math_lib]
 
-        proc = subprocess.run(command, text=True, capture_output=True)
+        proc = subprocess.run(command, text=True, capture_output=True, errors="replace", timeout=timeout, cwd=cwd)
         if proc.returncode != 0:
             output = (proc.stdout + proc.stderr).strip()
             output = _with_tls_dependency_hint(output, link_libs or [], target)
@@ -749,7 +756,7 @@ def _with_tls_dependency_hint(output: str, link_libs: list[str], target: str | N
     hint = (
         "SYS.NET TLS 在 POSIX 目标需要 OpenSSL 开发文件（openssl/ssl.h、libssl、libcrypto）。\n"
         "Debian/Ubuntu: apt install libssl-dev；Fedora/RHEL: dnf install openssl-devel；"
-        "macOS: brew install openssl pkg-config。"
+        "macOS: brew install openssl；确保编译器的头文件和库搜索路径包含安装目录。"
     )
     if target_name != host_target():
         hint += " 交叉编译时必须提供目标平台的 OpenSSL SDK，不能复用宿主机库。"

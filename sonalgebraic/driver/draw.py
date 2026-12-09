@@ -5,13 +5,12 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 import os
 from pathlib import Path
-import shlex
 import shutil
-import subprocess
 from tempfile import TemporaryDirectory
 
 from ..core.errors import SonCompileError
 from ..packaging.toolchain import host_target, normalize_target
+from .pkg_config import pkg_config_flags
 
 
 def draw_build_args(features: set[str] | None, target: str | None) -> tuple[list[str], Path | None]:
@@ -29,21 +28,20 @@ def draw_build_args(features: set[str] | None, target: str | None) -> tuple[list
         include = sdk / "include"
         lib = sdk / "lib" / arch / "SDL3.lib"
         dll = lib.with_suffix(".dll")
-        if not (include / "SDL3" / "SDL.h").is_file() or not lib.is_file() or not dll.is_file():
-            raise SonCompileError(f"SYS.DRAW 缺少 {target_name} 所需的 SDL3 头文件、导入库或 DLL：{sdk}")
+        missing = [str(path.relative_to(sdk)) for path in (include / "SDL3" / "SDL.h", lib, dll) if not path.is_file()]
+        if missing:
+            raise SonCompileError(
+                f"SYS.DRAW 的 SADK_SDL3_ROOT={sdk} 缺少 {target_name} 所需文件：{', '.join(missing)}。"
+                "请指向 SDL3 VC 开发包解压后包含 include/ 和 lib/ 的目录。"
+            )
         return [f"-I{include}", str(lib)], dll
 
     if target_name != host_target() and not os.environ.get("PKG_CONFIG_LIBDIR"):
         raise SonCompileError(f"交叉编译 SYS.DRAW 到 {target_name} 需要用 PKG_CONFIG_LIBDIR 指定目标 SDL3 的 pkg-config 目录")
     try:
-        result = subprocess.run(
-            ["pkg-config", "--cflags", "--libs", "sdl3 >= 3.4.0"], capture_output=True, text=True, timeout=15,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise SonCompileError("SYS.DRAW 需要 pkg-config 和 SDL 3.4 或更新的开发包") from exc
-    if result.returncode != 0:
-        raise SonCompileError(f"SYS.DRAW 需要 pkg-config 可查到的 SDL 3.4 或更新的开发包：\n{result.stderr.strip()}")
-    return shlex.split(result.stdout), None
+        return pkg_config_flags("sdl3 >= 3.4.0"), None
+    except SonCompileError as exc:
+        raise SonCompileError(f"SYS.DRAW 需要 SDL 3.4+ 开发包；检查 PKG_CONFIG_PATH 或 PKG_CONFIG_LIBDIR。{exc}") from exc
 
 
 def draw_module_dlls(dlls: Sequence[Path], sdk_dll: Path | None) -> list[Path]:
